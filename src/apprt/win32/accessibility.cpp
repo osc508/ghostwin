@@ -254,6 +254,8 @@ public:
         case UIA_IsContentElementPropertyId:
             set_bool(result, true);
             break;
+        // JAWS calls the pane unavailable without this.
+        case UIA_IsEnabledPropertyId: set_bool(result, IsWindowEnabled(hwnd)); break;
         case UIA_HasKeyboardFocusPropertyId: {
             NodeRef focused;
             if (ghostty_accessibility_node_focused(state, &focused) == S_OK) set_bool(result, false);

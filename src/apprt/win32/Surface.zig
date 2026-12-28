@@ -1703,8 +1703,14 @@ fn updateAccessibleTitle(self: *Surface) void {
 /// Handle the WM_GETOBJECT of a UI Automation client. Null if there is no
 /// provider to return.
 pub fn handleGetObject(self: *Surface, wparam: usize, lparam: isize) ?isize {
+    const accessibility = self.createAccessibility() orelse return null;
+    return accessibility.getObject(wparam, lparam);
+}
+
+/// The pane's accessibility state, created if there is none yet.
+fn createAccessibility(self: *Surface) ?*Accessibility {
     const hwnd = self.hwnd orelse return null;
-    const accessibility = self.accessibility.load(.acquire) orelse accessibility: {
+    return self.accessibility.load(.acquire) orelse accessibility: {
         const created = Accessibility.create(
             hwnd,
             self.effectiveTitle(),
@@ -1719,7 +1725,6 @@ pub fn handleGetObject(self: *Surface, wparam: usize, lparam: isize) ?isize {
         self.accessibility.store(created, .release);
         break :accessibility created;
     };
-    return accessibility.getObject(wparam, lparam);
 }
 
 /// Toggle fullscreen mode. Delegates to the parent Window.
@@ -5223,6 +5228,10 @@ fn withdrawDesktopNotifications(self: *Surface) void {
 }
 
 pub fn handleFocus(self: *Surface, focused: bool) void {
+    // JAWS can miss the focus change of a window that is just opening. It then
+    // stays on what had the focus before and never asks for the pane, so don't
+    // wait for it to ask before reporting the focus.
+    if (focused and w32.screenReaderRunning()) _ = self.createAccessibility();
     if (self.accessibility.load(.acquire)) |accessibility| accessibility.setFocused(focused);
     if (!self.core_surface_ready) return;
     if (focused) {

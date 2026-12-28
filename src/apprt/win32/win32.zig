@@ -153,6 +153,18 @@ pub fn objectId(lparam: isize) i32 {
     return @truncate(lparam);
 }
 
+extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) i32;
+
+/// Whether a screen reader has told Windows that it is running. Never in tests,
+/// so that they do the same on every machine: UI Automation would read the
+/// panes they make, which have no program behind them.
+pub fn screenReaderRunning() bool {
+    if (@import("builtin").is_test) return false;
+    const SPI_GETSCREENREADER = 0x0046;
+    var running: i32 = 0;
+    return SystemParametersInfoW(SPI_GETSCREENREADER, 0, &running, 0) != 0 and running != 0;
+}
+
 test "the object ID of WM_GETOBJECT ignores the upper half of the LPARAM" {
     try std.testing.expectEqual(OBJID_CLIENT, objectId(-4));
     try std.testing.expectEqual(OBJID_CLIENT, objectId(0xFFFFFFFC));
