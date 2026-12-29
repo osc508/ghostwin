@@ -1606,7 +1606,7 @@ pub const StreamHandler = struct {
         const was_enabled = self.semantic_tree.getMode(.session);
         try self.semantic_tree.setMode(value.mode, value.enabled, .{
             .alt_screen = self.terminal.screens.active_key == .alternate,
-        }, semanticTreeNow());
+        }, try .random(global.io()), semanticTreeNow());
         if (!was_enabled and self.semantic_tree.getMode(.session)) {
             self.messageWriter(.semantic_tree_started);
         }

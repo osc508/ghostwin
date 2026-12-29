@@ -65,6 +65,9 @@ pub fn setMode(
     mode: Mode,
     enabled: bool,
     context: Context,
+    /// The key for the session, if this starts one (§6.2). It has to be a new
+    /// one each time.
+    key: sessionpkg.Key,
     now: u64,
 ) Allocator.Error!void {
     if (!self.supports(mode)) return;
@@ -73,7 +76,7 @@ pub fn setMode(
             self.end();
             if (!enabled) return;
             self.context = context;
-            try self.session.enable(now);
+            try self.session.enable(key, now);
         },
         .numeric_actions => {
             var accepts = self.session.accepts;
@@ -143,7 +146,7 @@ const testing = std.testing;
 
 const test_update: inbandpkg.Sequence = .{
     .len = 100,
-    .params = "t=update:f=1",
+    .params = "t=update:f=1:k=12345.54321.33333",
     // {"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"group","actions":["click"]}]}
     .payload = "eyJmdWxsIjp0cnVlLCJzZXEiOjEsInJvb3QiOjEsImZvY3VzIjoxLCJuYW1lIjoidCIsIm5vZGVzIjpbeyJpZCI6MSwicm9sZSI6Imdyb3VwIiwiYWN0aW9ucyI6WyJjbGljayJdfV19",
 };
@@ -152,14 +155,14 @@ fn testStarted(context: Context) !Endpoint {
     var e: Endpoint = .init(testing.allocator, .{});
     errdefer e.deinit();
     try e.session.setWanted(true, 0);
-    try e.setMode(.session, true, context, 0);
+    try e.setMode(.session, true, context, .for_tests, 0);
     try e.inband.sequence(&e.session, test_update, 0);
     try testing.expect(e.session.tree != null);
     try testing.expect(e.takeChanged());
     try testing.expect(!e.takeChanged());
     const replies = (try e.takeReplies(testing.allocator)).?;
     defer testing.allocator.free(replies);
-    try testing.expectEqualStrings("\x1b[?508;1;1;4;1024;10000;0y\x1b[?508;2y", replies);
+    try testing.expectEqualStrings("\x1b[?508;1;1;4;1024;10000;0;12345;54321;33333y\x1b[?508;2y", replies);
     try testing.expect(try e.takeReplies(testing.allocator) == null);
     return e;
 }
@@ -167,9 +170,9 @@ fn testStarted(context: Context) !Endpoint {
 test "action modes aren't there unless the terminal can use them" {
     var e: Endpoint = .init(testing.allocator, .{ .numeric_actions = true });
     defer e.deinit();
-    try e.setMode(.session, true, .{}, 0);
-    try e.setMode(.numeric_actions, true, .{}, 0);
-    try e.setMode(.text_actions, true, .{}, 0);
+    try e.setMode(.session, true, .{}, .for_tests, 0);
+    try e.setMode(.numeric_actions, true, .{}, .for_tests, 0);
+    try e.setMode(.text_actions, true, .{}, .for_tests, 0);
     try testing.expect(e.supports(.session) and e.supports(.numeric_actions));
     try testing.expect(!e.supports(.text_actions));
     try testing.expectEqual(sessionpkg.Accepts{ .numeric = true }, e.session.accepts);
@@ -179,13 +182,13 @@ test "action modes need a session and don't outlive it" {
     var e: Endpoint = .init(testing.allocator, .{ .numeric_actions = true, .text_actions = true });
     defer e.deinit();
     const context: Context = .{};
-    try e.setMode(.numeric_actions, true, context, 0);
+    try e.setMode(.numeric_actions, true, context, .for_tests, 0);
     try testing.expect(!e.getMode(.numeric_actions));
-    try e.setMode(.session, true, context, 0);
-    try e.setMode(.numeric_actions, true, context, 0);
-    try e.setMode(.text_actions, true, context, 0);
+    try e.setMode(.session, true, context, .for_tests, 0);
+    try e.setMode(.numeric_actions, true, context, .for_tests, 0);
+    try e.setMode(.text_actions, true, context, .for_tests, 0);
     try testing.expect(e.getMode(.numeric_actions) and e.getMode(.text_actions));
-    try e.setMode(.session, true, context, 0);
+    try e.setMode(.session, true, context, .for_tests, 0);
     try testing.expect(e.getMode(.session));
     try testing.expect(!e.getMode(.numeric_actions) and !e.getMode(.text_actions));
 }
