@@ -47,7 +47,12 @@ function Pattern-Of($element, [string]$name) {
 # Not the pattern itself, since a function returns an empty one as nothing.
 function Has-Pattern($element, [string]$name) { $null -ne (Pattern-Of $element $name) }
 # What the program was asked to do.
-function Asked { if (Test-Path $log) { [IO.File]::ReadAllText($log) } else { '' } }
+function Asked {
+    if (-not (Test-Path $log)) { return '' }
+    # The program can be writing to it.
+    $reader = [IO.StreamReader][IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+    try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
 
 $program = @'
 param([string]$log)
