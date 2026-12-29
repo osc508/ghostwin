@@ -994,12 +994,15 @@ fn helpText(tmp: Allocator, view: *const View, node: *const Node) Allocator.Erro
     return node.placeholder orelse "";
 }
 
-/// What nodes that another one refers to say. They may be hidden.
+/// What nodes that another one refers to say. They may be hidden. Many nodes
+/// can refer to the same long texts, so there's a limit to what each copies.
 fn textOfAll(tmp: Allocator, view: *const View, ids: []const u32) Allocator.Error![]const u8 {
     var all: std.ArrayList(u8) = .empty;
     for (ids) |id| {
         const node = view.get(id) orelse continue;
-        try appendPart(tmp, &all, node.label orelse node.value orelse "", " ");
+        const text = node.label orelse node.value orelse "";
+        try appendPart(tmp, &all, osc508.clip(text, osc508.max_related_text_bytes -| all.items.len), " ");
+        if (all.items.len >= osc508.max_related_text_bytes) break;
     }
     return all.items;
 }
