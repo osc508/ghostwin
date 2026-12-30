@@ -69,7 +69,7 @@ $in = [Console]::OpenStandardInput(); $out = [Console]::OpenStandardOutput()
 function Send([string]$s) { $b = [Text.Encoding]::UTF8.GetBytes($s); $out.Write($b, 0, $b.Length); $out.Flush() }
 function Message([string]$head, $data) {
     $json = ConvertTo-Json $data -Compress -Depth 9
-    Send ("$e]508;$head;" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=') + [char]27 + '\')
+    Send ("$e]508;${head}:k=$script:key;" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=') + [char]27 + '\')
 }
 $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $script:theme = 61; $script:seq = 0; $script:name = 'gr' + [char]0xFC + 'n'
 function Tree {
@@ -102,7 +102,7 @@ while (($n = $in.Read($buffer, 0, 4096)) -gt 0) {
         $pending = $pending.Substring($matches[0].Length)
         if ($matches[1]) {
             $p = $matches[1].Split(';')
-            if ($p[0] -eq '1') { if ([int]$p[5] -band 1) { Send "$e[?2509h" }; if ([int]$p[5] -band 2) { Send "$e[?2510h" } }
+            if ($p[0] -eq '1') { $script:key = $p[6..8] -join '.'; if ([int]$p[5] -band 1) { Send "$e[?2509h" }; if ([int]$p[5] -band 2) { Send "$e[?2510h" } }
             if ($p[0] -eq '2') { Tree }
             if ($p[0] -eq '4') {
                 [IO.File]::AppendAllText($log, "action $($p[2]) $($p[3])`n")
