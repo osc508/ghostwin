@@ -65,6 +65,13 @@ struct NodeInfo {
 };
 enum class NodeString : int { name, help, value };
 
+// The same as SemanticTree.Place: a table, or where a cell is in one.
+struct NodePlace {
+    NodeRef table;
+    INT32 rows, cols, row, col, is_table, has_headers;
+};
+enum class Axis : int { column, row };
+
 extern "C" {
 void ghostty_accessibility_destroy(void *state);
 void ghostty_accessibility_check(void *state);
@@ -94,6 +101,9 @@ HRESULT ghostty_accessibility_node_string(void *state, NodeRef ref, NodeString w
 HRESULT ghostty_accessibility_node_rect(void *state, NodeRef ref, double *result);
 HRESULT ghostty_accessibility_node_container(void *state, NodeRef ref, NodeRef *result);
 HRESULT ghostty_accessibility_node_selection(void *state, NodeRef ref, HRESULT (*add)(void *context, NodeRef ref), void *context);
+HRESULT ghostty_accessibility_node_place(void *state, NodeRef ref, NodePlace *result);
+HRESULT ghostty_accessibility_node_headers(void *state, NodeRef ref, Axis axis, HRESULT (*add)(void *context, NodeRef ref), void *context);
+HRESULT ghostty_accessibility_node_cell(void *state, NodeRef ref, UINT32 row, UINT32 col, NodeRef *result);
 HRESULT ghostty_accessibility_node_act(void *state, NodeRef ref, const char *action);
 HRESULT ghostty_accessibility_node_set_value(void *state, NodeRef ref, const wchar_t *value);
 HRESULT ghostty_accessibility_node_set_number(void *state, NodeRef ref, double value);
@@ -636,7 +646,11 @@ class Node final : public IRawElementProviderSimple,
                    public ISelectionProvider,
                    public IExpandCollapseProvider,
                    public IScrollItemProvider,
-                   public IValueProvider {
+                   public IValueProvider,
+                   public IGridProvider,
+                   public ITableProvider,
+                   public IGridItemProvider,
+                   public ITableItemProvider {
 public:
     Node(Provider *provider, NodeRef ref) : provider(provider), state(provider->state), ref(ref) { provider->AddRef(); }
 
@@ -663,7 +677,9 @@ public:
                    find<IInvokeProvider>(iid, result) || find<IToggleProvider>(iid, result) ||
                    find<ISelectionItemProvider>(iid, result) || find<ISelectionProvider>(iid, result) ||
                    find<IExpandCollapseProvider>(iid, result) || find<IScrollItemProvider>(iid, result) ||
-                   find<IValueProvider>(iid, result))) return E_NOINTERFACE;
+                   find<IValueProvider>(iid, result) || find<IGridProvider>(iid, result) ||
+                   find<ITableProvider>(iid, result) || find<IGridItemProvider>(iid, result) ||
+                   find<ITableItemProvider>(iid, result))) return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }
@@ -795,30 +811,9 @@ public:
     }
 
     IFACEMETHODIMP GetSelection(SAFEARRAY **result) override {
-        if (!result) return E_INVALIDARG;
-        *result = nullptr;
-        struct Found {
-            Provider *provider;
-            SAFEARRAY *array;
-            LONG count;
-            static HRESULT add(void *context, NodeRef ref) {
-                auto *self = static_cast<Found *>(context);
-                SAFEARRAYBOUND bound = {static_cast<ULONG>(self->count) + 1, 0};
-                HRESULT hr = SafeArrayRedim(self->array, &bound);
-                if (FAILED(hr)) return hr;
-                IRawElementProviderSimple *element = self->provider->element_of(ref);
-                if (!element) return E_OUTOFMEMORY;
-                hr = SafeArrayPutElement(self->array, &self->count, element);
-                element->Release();
-                self->count++;
-                return hr;
-            }
-        } found = {provider, SafeArrayCreateVector(VT_UNKNOWN, 0, 0), 0};
-        if (!found.array) return E_OUTOFMEMORY;
-        const HRESULT hr = ghostty_accessibility_node_selection(state, ref, Found::add, &found);
-        if (FAILED(hr)) SafeArrayDestroy(found.array);
-        else *result = found.array;
-        return hr;
+        return elements(result, [this](auto add, void *context) {
+            return ghostty_accessibility_node_selection(state, ref, add, context);
+        });
     }
     IFACEMETHODIMP get_CanSelectMultiple(BOOL *result) override { return flag(NodeInfo::multiselectable, result); }
     IFACEMETHODIMP get_IsSelectionRequired(BOOL *result) override {
@@ -850,6 +845,48 @@ public:
     // Whether the user can type in it, even if a client cannot set the value.
     IFACEMETHODIMP get_IsReadOnly(BOOL *result) override { return flag(NodeInfo::readonly, result); }
 
+    // Tables and their cells. Screen readers get the headers of a cell here.
+    IFACEMETHODIMP get_RowCount(int *result) override { return place(&NodePlace::rows, result); }
+    IFACEMETHODIMP get_ColumnCount(int *result) override { return place(&NodePlace::cols, result); }
+    // Nothing for a cell that the program has not sent, as in a long table
+    // that has scrolled.
+    IFACEMETHODIMP GetItem(int row, int column, IRawElementProviderSimple **result) override {
+        if (!result) return E_INVALIDARG;
+        *result = nullptr;
+        NodePlace table;
+        HRESULT hr = ghostty_accessibility_node_place(state, ref, &table);
+        if (hr != S_OK) return FAILED(hr) ? hr : UIA_E_NOTSUPPORTED;
+        if (row < 0 || column < 0 || row >= table.rows || column >= table.cols) return E_INVALIDARG;
+        NodeRef found;
+        hr = ghostty_accessibility_node_cell(state, ref, row, column, &found);
+        if (hr != S_OK) return FAILED(hr) ? hr : S_OK;
+        *result = provider->element_of(found);
+        return *result ? S_OK : E_OUTOFMEMORY;
+    }
+    IFACEMETHODIMP get_RowOrColumnMajor(RowOrColumnMajor *result) override {
+        if (!result) return E_INVALIDARG;
+        *result = RowOrColumnMajor_RowMajor;
+        return S_OK;
+    }
+    IFACEMETHODIMP GetRowHeaders(SAFEARRAY **result) override { return headers(Axis::row, result); }
+    IFACEMETHODIMP GetColumnHeaders(SAFEARRAY **result) override { return headers(Axis::column, result); }
+    IFACEMETHODIMP get_Row(int *result) override { return place(&NodePlace::row, result); }
+    IFACEMETHODIMP get_Column(int *result) override { return place(&NodePlace::col, result); }
+    // The protocol has no cells that span several.
+    IFACEMETHODIMP get_RowSpan(int *result) override { return one(result); }
+    IFACEMETHODIMP get_ColumnSpan(int *result) override { return one(result); }
+    IFACEMETHODIMP get_ContainingGrid(IRawElementProviderSimple **result) override {
+        if (!result) return E_INVALIDARG;
+        *result = nullptr;
+        NodePlace found;
+        const HRESULT hr = ghostty_accessibility_node_place(state, ref, &found);
+        if (hr != S_OK) return FAILED(hr) ? hr : S_OK;
+        *result = provider->element_of(found.table);
+        return *result ? S_OK : E_OUTOFMEMORY;
+    }
+    IFACEMETHODIMP GetRowHeaderItems(SAFEARRAY **result) override { return headers(Axis::row, result); }
+    IFACEMETHODIMP GetColumnHeaderItems(SAFEARRAY **result) override { return headers(Axis::column, result); }
+
 private:
     ~Node() { provider->Release(); }
 
@@ -862,6 +899,51 @@ private:
         BSTR text = nullptr;
         const HRESULT hr = ghostty_accessibility_node_string(state, ref, which, &text);
         return FAILED(hr) ? hr : set_string(result, text);
+    }
+    // The elements that `each` calls a function with.
+    template <typename Each> HRESULT elements(SAFEARRAY **result, Each each) const {
+        if (!result) return E_INVALIDARG;
+        *result = nullptr;
+        struct Found {
+            Provider *provider;
+            SAFEARRAY *array;
+            LONG count;
+            static HRESULT add(void *context, NodeRef ref) {
+                auto *self = static_cast<Found *>(context);
+                SAFEARRAYBOUND bound = {static_cast<ULONG>(self->count) + 1, 0};
+                HRESULT hr = SafeArrayRedim(self->array, &bound);
+                if (FAILED(hr)) return hr;
+                IRawElementProviderSimple *element = self->provider->element_of(ref);
+                if (!element) return E_OUTOFMEMORY;
+                hr = SafeArrayPutElement(self->array, &self->count, element);
+                element->Release();
+                self->count++;
+                return hr;
+            }
+        } found = {provider, SafeArrayCreateVector(VT_UNKNOWN, 0, 0), 0};
+        if (!found.array) return E_OUTOFMEMORY;
+        const HRESULT hr = each(Found::add, &found);
+        if (FAILED(hr)) SafeArrayDestroy(found.array);
+        else *result = found.array;
+        return hr;
+    }
+    HRESULT headers(Axis axis, SAFEARRAY **result) const {
+        return elements(result, [this, axis](auto add, void *context) {
+            return ghostty_accessibility_node_headers(state, ref, axis, add, context);
+        });
+    }
+    // One number about where it is.
+    HRESULT place(INT32 NodePlace::*which, int *result) const {
+        if (!result) return E_INVALIDARG;
+        NodePlace found = {};
+        const HRESULT hr = ghostty_accessibility_node_place(state, ref, &found);
+        *result = found.*which;
+        return FAILED(hr) ? hr : S_OK;
+    }
+    static HRESULT one(int *result) {
+        if (!result) return E_INVALIDARG;
+        *result = 1;
+        return S_OK;
     }
     // The protocol has no action for this, so it only works if it is so already.
     HRESULT only_if(bool selected) const {
@@ -993,6 +1075,23 @@ HRESULT Node::GetPatternProvider(PATTERNID id, IUnknown **result) {
         if (!info.is(NodeInfo::text)) break;
         *result = new (std::nothrow) NodeText(this);
         return *result ? S_OK : E_OUTOFMEMORY;
+    case UIA_GridPatternId:
+    case UIA_TablePatternId:
+    case UIA_GridItemPatternId:
+    case UIA_TableItemPatternId: {
+        NodePlace place;
+        const HRESULT placed = ghostty_accessibility_node_place(state, ref, &place);
+        if (placed != S_OK) return FAILED(placed) ? placed : S_OK;
+        const bool of_table = id == UIA_GridPatternId || id == UIA_TablePatternId;
+        // Only tables with headers have the Table pattern.
+        if (of_table != !!place.is_table || (id == UIA_TablePatternId && !place.has_headers)) break;
+        *result = id == UIA_GridPatternId ? static_cast<IUnknown *>(static_cast<IGridProvider *>(this))
+            : id == UIA_TablePatternId ? static_cast<IUnknown *>(static_cast<ITableProvider *>(this))
+            : id == UIA_GridItemPatternId ? static_cast<IUnknown *>(static_cast<IGridItemProvider *>(this))
+            : static_cast<IUnknown *>(static_cast<ITableItemProvider *>(this));
+        AddRef();
+        break;
+    }
     }
     return S_OK;
 }

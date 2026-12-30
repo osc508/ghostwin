@@ -1211,6 +1211,49 @@ const exports = struct {
         }.f);
     }
 
+    /// Returns S_FALSE for what is neither a table nor a cell of one.
+    export fn ghostty_accessibility_node_place(self: *Accessibility, ref: Ref, result: *SemanticTree.Place) i32 {
+        const Context = struct { ref: Ref, result: *SemanticTree.Place };
+        return self.readNode(Context{ .ref = ref, .result = result }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                c.result.* = try a.tree.place(tmp, c.ref) orelse return S_FALSE;
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Calls `add` with `context` for each column or row header of a table or
+    /// of a cell, while a lock is held.
+    export fn ghostty_accessibility_node_headers(
+        self: *Accessibility,
+        ref: Ref,
+        axis: SemanticTree.Axis,
+        add: *const fn (*anyopaque, Ref) callconv(.c) i32,
+        context: *anyopaque,
+    ) i32 {
+        const Context = struct { ref: Ref, axis: SemanticTree.Axis, add: @TypeOf(add), context: *anyopaque };
+        return self.readNode(Context{ .ref = ref, .axis = axis, .add = add, .context = context }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                for (try a.tree.headers(tmp, c.ref, c.axis)) |header| {
+                    const hr = c.add(c.context, header);
+                    if (hr < 0) return hr;
+                }
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Returns S_FALSE if the program has not sent the cell.
+    export fn ghostty_accessibility_node_cell(self: *Accessibility, ref: Ref, row: u32, col: u32, result: *Ref) i32 {
+        const Context = struct { ref: Ref, row: u32, col: u32, result: *Ref };
+        return self.readNode(Context{ .ref = ref, .row = row, .col = col, .result = result }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                c.result.* = try a.tree.cellAt(tmp, c.ref, c.row, c.col) orelse return S_FALSE;
+                return S_OK;
+            }
+        }.f);
+    }
+
     /// Ask the program to do one of the actions without parameters.
     export fn ghostty_accessibility_node_act(self: *Accessibility, ref: Ref, action: [*:0]const u8) i32 {
         const standard = std.meta.stringToEnum(StandardAction, std.mem.span(action)) orelse return E_INVALIDARG;
@@ -1278,11 +1321,12 @@ fn readNode(
 }
 
 /// Where a node is, in client pixels. What sticks out of the pane is cut off,
-/// and a node that does not say where it is has all of the pane.
+/// and a node has all of the pane if neither it nor anything around it says
+/// where it is.
 fn nodeRect(self: *Accessibility, ref: Ref, geometry: Geometry, client: w32.RECT) Error![4]f64 {
     const width: f64 = @floatFromInt(client.right);
     const height: f64 = @floatFromInt(client.bottom);
-    const cells = try self.tree.cells(alloc, ref) orelse return .{ 0, 0, width, height };
+    const cells = try self.tree.highlight(alloc, ref) orelse return .{ 0, 0, width, height };
     const edge = struct {
         fn f(padding: u32, cell: u32, n: i64, max: f64) f64 {
             const at = @as(f64, @floatFromInt(padding)) + @as(f64, @floatFromInt(cell)) * @as(f64, @floatFromInt(n));

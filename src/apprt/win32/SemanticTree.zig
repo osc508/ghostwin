@@ -842,6 +842,168 @@ pub fn selection(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Clo
     return result.items;
 }
 
+/// Which cell of a table is where. Programs say so with `row` and `col`, which
+/// count from 0. Where they do not, a cell comes after the one before it. A
+/// column header heads every cell in its column, and a row header every cell
+/// in its row. The protocol has no cells that span several of either.
+const Table = struct {
+    cells: std.ArrayList(Cell) = .empty,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    next_row: u32 = 0,
+
+    const Cell = struct {
+        id: u32,
+        row: u32,
+        col: u32,
+        heads: enum { nothing, column, row },
+    };
+
+    fn of(tmp: Allocator, view: *const View, node: *const Node) Allocator.Error!Table {
+        var table: Table = .{};
+        try table.addRows(tmp, view, node);
+        // Long tables say how big they are, because they do not send every row.
+        table.rows = @max(table.rows, node.rows orelse 0);
+        table.cols = @max(table.cols, node.cols orelse 0);
+        return table;
+    }
+
+    fn find(self: *const Table, id: u32) ?*const Cell {
+        for (self.cells.items) |*cell| if (cell.id == id) return cell;
+        return null;
+    }
+
+    /// Rows can be in groups. What is inside a cell, such as another table, is
+    /// not part of this one.
+    fn addRows(self: *Table, tmp: Allocator, view: *const View, node: *const Node) Allocator.Error!void {
+        for (node.children) |id| {
+            if (!view.shown(id)) continue;
+            const child = view.get(id).?;
+            if (eql(child.role, "row")) {
+                try self.addRow(tmp, view, child);
+            } else if (isAny(child.role, &.{ "rowgroup", "group", "generic" })) {
+                try self.addRows(tmp, view, child);
+            }
+        }
+    }
+
+    fn addRow(self: *Table, tmp: Allocator, view: *const View, node: *const Node) Allocator.Error!void {
+        var found: std.ArrayList(*const Node) = .empty;
+        defer found.deinit(tmp);
+        try findCells(tmp, view, node, &found);
+        const row = node.row orelse for (found.items) |cell| {
+            if (cell.row) |row| break row;
+        } else self.next_row;
+        self.next_row = row +| 1;
+        self.rows = @max(self.rows, self.next_row);
+        var next_col: u32 = 0;
+        for (found.items) |cell| {
+            const at_row = cell.row orelse row;
+            const col = cell.col orelse next_col;
+            next_col = col +| 1;
+            self.rows = @max(self.rows, at_row +| 1);
+            self.cols = @max(self.cols, next_col);
+            try self.cells.append(tmp, .{
+                .id = cell.id,
+                .row = at_row,
+                .col = col,
+                .heads = if (eql(cell.role, "columnheader")) .column else if (eql(cell.role, "rowheader")) .row else .nothing,
+            });
+        }
+    }
+
+    fn findCells(tmp: Allocator, view: *const View, node: *const Node, found: *std.ArrayList(*const Node)) Allocator.Error!void {
+        for (node.children) |id| {
+            if (!view.shown(id)) continue;
+            const child = view.get(id).?;
+            if (isCell(child)) {
+                try found.append(tmp, child);
+            } else if (isAny(child.role, &.{ "group", "generic" })) {
+                try findCells(tmp, view, child, found);
+            }
+        }
+    }
+};
+
+/// The table that an element is, or is a cell of, and that table's element.
+fn tableOf(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }!?struct { Ref, Table } {
+    if (ref.eql(.speaker)) return null;
+    const view, const entry = try self.find(ref);
+    if (isTable(entry.node)) return .{ ref, try .of(tmp, view, entry.node) };
+    if (!isCell(entry.node)) return null;
+    var id = entry.parent;
+    while (view.nodes.getPtr(id)) |parent| : (id = parent.parent) {
+        if (isCell(parent.node)) return null;
+        if (isTable(parent.node)) return .{ view.ref(id) orelse return null, try .of(tmp, view, parent.node) };
+    }
+    return null;
+}
+
+/// What a client can ask about a table, or about where a cell is in one. The
+/// layout matches accessibility.cpp.
+pub const Place = extern struct {
+    table: Ref,
+    rows: i32,
+    cols: i32,
+    /// 0 for the table itself.
+    row: i32 = 0,
+    col: i32 = 0,
+    is_table: i32,
+    has_headers: i32,
+};
+
+/// Null for what is neither a table nor a cell of one.
+pub fn place(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }!?Place {
+    const table_ref, const table = try self.tableOf(tmp, ref) orelse return null;
+    var result: Place = .{
+        .table = table_ref,
+        .rows = count(table.rows),
+        .cols = count(table.cols),
+        .is_table = @intFromBool(table_ref.eql(ref)),
+        .has_headers = 0,
+    };
+    for (table.cells.items) |cell| if (cell.heads != .nothing) {
+        result.has_headers = 1;
+    };
+    if (result.is_table == 0) {
+        const cell = table.find(ref.id) orelse return null;
+        result.row = count(cell.row);
+        result.col = count(cell.col);
+    }
+    return result;
+}
+
+pub const Axis = enum(c_int) { column, row };
+
+/// All column or row headers of a table, or those of one cell, in the order of
+/// the tree. A header is not its own.
+pub fn headers(self: *const SemanticTree, tmp: Allocator, ref: Ref, axis: Axis) error{ Closed, OutOfMemory }![]const Ref {
+    const table_ref, const table = try self.tableOf(tmp, ref) orelse return &.{};
+    const cell: ?*const Table.Cell = if (table_ref.eql(ref)) null else table.find(ref.id) orelse return &.{};
+    var result: std.ArrayList(Ref) = .empty;
+    for (table.cells.items) |other| {
+        if (switch (axis) {
+            .column => other.heads != .column,
+            .row => other.heads != .row,
+        }) continue;
+        if (cell) |c| if (c.heads == other.heads or switch (axis) {
+            .column => c.col != other.col,
+            .row => c.row != other.row,
+        }) continue;
+        try result.append(tmp, self.view.?.ref(other.id).?);
+    }
+    return result.items;
+}
+
+/// The cell at a place, or null if the program has not sent it, as in a long
+/// table that has scrolled.
+pub fn cellAt(self: *const SemanticTree, tmp: Allocator, ref: Ref, row: u32, col: u32) error{ Closed, OutOfMemory }!?Ref {
+    _, const table = try self.tableOf(tmp, ref) orelse return null;
+    for (table.cells.items) |cell|
+        if (cell.row == row and cell.col == col) return self.view.?.ref(cell.id);
+    return null;
+}
+
 fn appendReversed(alloc: Allocator, list: *std.ArrayList(u32), ids: []const u32) Allocator.Error!void {
     try list.appendSlice(alloc, ids);
     std.mem.reverse(u32, list.items[list.items.len - ids.len ..]);
@@ -893,6 +1055,22 @@ pub fn cells(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed,
     return result;
 }
 
+/// Where to show that an element is: its own place, or else that of the nearest
+/// element around it that has bounds. A table's row often does when its cells do
+/// not, and a highlight around the row says more than one around the whole pane.
+/// Not for finding what is at a point, or a cell would hide its row.
+pub fn highlight(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }!?Cells {
+    if (try self.cells(tmp, ref)) |own| return own;
+    if (ref.eql(.speaker)) return null;
+    const view, const entry = try self.find(ref);
+    var id = entry.parent;
+    while (view.nodes.getPtr(id)) |around| : (id = around.parent) {
+        if (around.node.bounds == null) continue;
+        return try self.cells(tmp, view.ref(id) orelse return null);
+    }
+    return null;
+}
+
 /// The innermost element at a cell, or null if there is only the pane.
 pub fn at(self: *const SemanticTree, tmp: Allocator, col: i64, row: i64) error{ Closed, OutOfMemory }!?Ref {
     const view = if (self.view) |*view| view else return null;
@@ -928,6 +1106,14 @@ fn isAny(role: []const u8, comptime roles: []const []const u8) bool {
 fn isTextField(node: *const Node) bool {
     return isAny(node.role, &.{ "textbox", "searchbox" }) or
         (eql(node.role, "combobox") and (node.value != null or node.sel != null) and !node.readonly);
+}
+
+fn isTable(node: *const Node) bool {
+    return isAny(node.role, &.{ "table", "grid" });
+}
+
+fn isCell(node: *const Node) bool {
+    return isAny(node.role, &.{ "cell", "gridcell", "columnheader", "rowheader" });
 }
 
 fn isContainer(node: *const Node) bool {
@@ -1122,6 +1308,21 @@ const TestTree = struct {
         defer arena.deinit();
         return self.tree.info(arena.allocator(), self.ref(id));
     }
+
+    fn expectPlace(self: *TestTree, id: u32, expected: ?[2]i32) !void {
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const actual = try self.tree.place(arena.allocator(), self.ref(id));
+        try testing.expectEqual(expected, if (actual) |v| [2]i32{ v.row, v.col } else null);
+    }
+
+    fn expectHeaders(self: *TestTree, id: u32, axis: Axis, expected: []const u32) !void {
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var ids: std.ArrayList(u32) = .empty;
+        for (try self.tree.headers(arena.allocator(), self.ref(id), axis)) |found| try ids.append(arena.allocator(), found.id);
+        try testing.expectEqualSlices(u32, expected, ids.items);
+    }
 };
 
 const test_menu =
@@ -1308,6 +1509,83 @@ test "semantic tree: hidden nodes are left out, but can label others" {
     , .{ .key = .other }, "3 range_value 5 6");
 }
 
+test "semantic tree: the headers of a cell" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    // The same with and without saying where each cell is.
+    for ([_][]const u8{
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"grid","label":"People","rows":3,"children":[10,20,30]},
+        \\{"id":10,"role":"row","children":[11,12]},
+        \\{"id":11,"role":"columnheader","label":"Name"},{"id":12,"role":"columnheader","label":"City"},
+        \\{"id":20,"role":"row","children":[21,22]},
+        \\{"id":21,"role":"rowheader","label":"Ada Berg"},{"id":22,"role":"gridcell","label":"Oslo"},
+        \\{"id":30,"role":"row","children":[31,32]},
+        \\{"id":31,"role":"rowheader","label":"Bo Dahl"},{"id":32,"role":"gridcell","label":"Lund"}]}
+        ,
+        \\{"full":true,"seq":2,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"grid","label":"People","children":[10,20,30]},
+        \\{"id":10,"role":"row","row":0,"children":[11,12]},
+        \\{"id":11,"role":"columnheader","label":"Name","col":0},{"id":12,"role":"columnheader","label":"City","col":1},
+        \\{"id":20,"role":"row","children":[21,22]},
+        \\{"id":21,"role":"rowheader","label":"Ada Berg","row":1,"col":0},{"id":22,"role":"gridcell","label":"Oslo","row":1,"col":1},
+        \\{"id":30,"role":"row","children":[31,32]},
+        \\{"id":31,"role":"rowheader","label":"Bo Dahl","row":2,"col":0},{"id":32,"role":"gridcell","label":"Lund","row":2,"col":1}]}
+    }, 0..) |json, i| {
+        try t.expect(json, .{}, if (i == 0) "structure\n1 focus_changed" else "");
+        try t.expectHeaders(1, .column, &.{ 11, 12 });
+        try t.expectHeaders(1, .row, &.{ 21, 31 });
+        try t.expectHeaders(32, .column, &.{12});
+        try t.expectHeaders(32, .row, &.{31});
+        // No header is its own, and rows have none.
+        try t.expectHeaders(31, .column, &.{11});
+        try t.expectHeaders(31, .row, &.{});
+        try t.expectHeaders(12, .column, &.{});
+        try t.expectHeaders(12, .row, &.{});
+        try t.expectHeaders(30, .column, &.{});
+        try t.expectPlace(32, .{ 2, 1 });
+        try t.expectPlace(30, null);
+
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const table = (try t.tree.place(alloc, t.ref(1))).?;
+        try testing.expectEqual(Place{ .table = t.ref(1), .rows = 3, .cols = 2, .is_table = 1, .has_headers = 1 }, table);
+        try testing.expect((try t.tree.place(alloc, t.ref(32))).?.table.eql(t.ref(1)));
+        try testing.expect((try t.tree.cellAt(alloc, t.ref(1), 2, 1)).?.eql(t.ref(32)));
+        try testing.expectEqual(null, try t.tree.cellAt(alloc, t.ref(1), 2, 2));
+        // A row without a name still is not a control.
+        try testing.expect(!(try t.infoOf(30)).flags.control);
+    }
+}
+
+test "semantic tree: tables that are not so simple" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    // Two header rows and a hidden header, far above the rows that are there,
+    // and a table in a cell.
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"table","rows":50001,"children":[2,30]},{"id":2,"role":"rowgroup","children":[10,20]},
+        \\{"id":10,"role":"row","children":[11,12]},{"id":11,"role":"columnheader"},{"id":12,"role":"columnheader"},
+        \\{"id":20,"role":"row","children":[21,22]},{"id":21,"role":"columnheader"},{"id":22,"role":"columnheader","hidden":true},
+        \\{"id":30,"role":"row","row":900,"children":[31,32]},{"id":31,"role":"cell"},{"id":32,"role":"cell","children":[40]},
+        \\{"id":40,"role":"table","children":[41]},{"id":41,"role":"row","children":[42]},{"id":42,"role":"cell"}]}
+    , .{}, "structure\n1 focus_changed");
+    try t.expectHeaders(31, .column, &.{ 11, 21 });
+    try t.expectHeaders(32, .column, &.{12});
+    try t.expectHeaders(32, .row, &.{});
+    try t.expectPlace(32, .{ 900, 1 });
+    try t.expectPlace(42, .{ 0, 0 });
+    try t.expectHeaders(42, .column, &.{});
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const inner = (try t.tree.place(arena.allocator(), t.ref(42))).?;
+    try testing.expect(inner.table.eql(t.ref(40)) and inner.has_headers == 0);
+    try testing.expectEqual(50001, (try t.tree.place(arena.allocator(), t.ref(1))).?.rows);
+}
+
 test "semantic tree: where the elements are" {
     var t: TestTree = .{};
     defer t.deinit();
@@ -1324,4 +1602,28 @@ test "semantic tree: where the elements are" {
     try testing.expect((try t.tree.at(alloc, 7, 9)).?.eql(t.ref(3)));
     try testing.expect((try t.tree.at(alloc, 7, 8)).?.eql(t.ref(1)));
     try testing.expectEqual(null, try t.tree.at(alloc, 7, 5));
+}
+
+test "semantic tree: an element without bounds is shown where the one around it is" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,7]},
+        \\{"id":2,"role":"grid","children":[3]},
+        \\{"id":3,"role":"row","bounds":[0,1,20,1],"children":[4,5]},
+        \\{"id":4,"role":"gridcell","label":"node"},
+        \\{"id":5,"role":"gridcell","label":"4812","children":[6]},
+        \\{"id":6,"role":"link","label":"4812","bounds":[5,1,2,1]},
+        \\{"id":7,"role":"status","label":"ready"}]}
+    , .{}, "structure\n1 focus_changed");
+    const alloc = testing.allocator;
+    const row = (try t.tree.cells(alloc, t.ref(3))).?;
+    try testing.expectEqual(null, try t.tree.cells(alloc, t.ref(4)));
+    try testing.expectEqual(row, (try t.tree.highlight(alloc, t.ref(4))).?);
+    // What is inside comes first.
+    try testing.expectEqual(try t.tree.cells(alloc, t.ref(6)), try t.tree.highlight(alloc, t.ref(5)));
+    try testing.expectEqual(null, try t.tree.highlight(alloc, t.ref(7)));
+    // The pointer still finds the row.
+    try testing.expect((try t.tree.at(alloc, 1, row.top)).?.eql(t.ref(3)));
 }
