@@ -803,8 +803,13 @@ public:
     }
 
     // In a list, moving the program's focus to an item is what selects it. A
-    // click would choose it.
-    IFACEMETHODIMP Select() override { return act("focus"); }
+    // click would choose it. A click is what checks a radio button, and the
+    // focus can be on one that isn't checked.
+    IFACEMETHODIMP Select() override {
+        NodeInfo found;
+        const HRESULT hr = info(&found);
+        return FAILED(hr) ? hr : act(found.control_type == UIA_RadioButtonControlTypeId ? "click" : "focus");
+    }
     IFACEMETHODIMP AddToSelection() override { return only_if(true); }
     IFACEMETHODIMP RemoveFromSelection() override { return only_if(false); }
     IFACEMETHODIMP get_IsSelected(BOOL *result) override { return flag(NodeInfo::selected, result); }

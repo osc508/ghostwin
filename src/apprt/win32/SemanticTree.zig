@@ -123,6 +123,7 @@ pub const Property = enum(i32) {
 };
 pub const EventId = enum(i32) {
     focus_changed = 20005,
+    removed_from_selection = 20011,
     selected = 20012,
     text_selection_changed = 20014,
     text_changed = 20015,
@@ -432,10 +433,13 @@ fn addChanges(
     if (toggleState(was)) |a| if (toggleState(is)) |b| try addInteger(events, ref, .toggle_state, a, b);
     if (was.expanded != null and is.expanded != null)
         try addInteger(events, ref, .expand_state, expandState(was), expandState(is));
-    const selected = is.selected orelse false;
-    if ((was.selected orelse false) != selected) {
+    const selected = selectionState(is) orelse false;
+    if ((selectionState(was) orelse false) != selected) {
         try addInteger(events, ref, .is_selected, @intFromBool(!selected), @intFromBool(selected));
-        if (selected) try events.add(.{ .plain = .{ .ref = ref, .id = .selected } });
+        if (selected)
+            try events.add(.{ .plain = .{ .ref = ref, .id = .selected } })
+        else if (eql(is.role, "radio"))
+            try events.add(.{ .plain = .{ .ref = ref, .id = .removed_from_selection } });
     }
 }
 
@@ -756,6 +760,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
     const focused = ref.eql(self.focus);
     const named = (try self.name(tmp, ref)).len > 0;
     const toggle = toggleState(node);
+    const selected = selectionState(node);
     return .{
         .control_type = entry.type,
         .flags = .{
@@ -770,12 +775,13 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .heading = eql(role, "heading"),
             // So does a row.
             .control = (entry.type != .group and !eql(role, "row")) or named,
-            .invoke = toggle == null and can(node, accepts, "click"),
+            // A radio button is selected instead.
+            .invoke = toggle == null and can(node, accepts, "click") and !(eql(role, "radio") and selected != null),
             .toggle = toggle != null,
             // Without this field nobody knows, and a screen reader would say
             // that it is not selected.
-            .selection_item = node.selected != null,
-            .selected = node.selected orelse false,
+            .selection_item = selected != null,
+            .selected = selected orelse false,
             .selection = isContainer(node),
             .multiselectable = node.multiselectable,
             .expandable = node.expanded != null,
@@ -826,7 +832,7 @@ pub fn container(self: *const SemanticTree, ref: Ref) error{Closed}!?Ref {
     const view, const entry = try self.find(ref);
     var id = entry.parent;
     while (view.nodes.getPtr(id)) |parent| : (id = parent.parent)
-        if (isContainer(parent.node)) return view.ref(id);
+        if (isContainer(parent.node) and belongs(entry.node, parent.node)) return view.ref(id);
     return null;
 }
 
@@ -839,7 +845,7 @@ pub fn selection(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Clo
     while (todo.pop()) |id| {
         const child = view.ref(id) orelse continue;
         const node = view.get(id).?;
-        if (node.selected orelse false) try result.append(tmp, child);
+        if (belongs(node, entry.node) and selectionState(node) orelse false) try result.append(tmp, child);
         try appendReversed(tmp, &todo, node.children);
     }
     return result.items;
@@ -1120,7 +1126,20 @@ fn isCell(node: *const Node) bool {
 }
 
 fn isContainer(node: *const Node) bool {
-    return isAny(node.role, &.{ "listbox", "tablist", "tree", "grid" });
+    return isAny(node.role, &.{ "listbox", "tablist", "tree", "grid", "radiogroup" });
+}
+
+/// Radio buttons only belong to a radio group, and nothing else does.
+fn belongs(node: *const Node, in: *const Node) bool {
+    return eql(node.role, "radio") == eql(in.role, "radiogroup");
+}
+
+/// Whether it is selected, or null if nobody knows. A radio button's `checked`
+/// is this too, because UI Automation never lets one be toggled: pressing it
+/// again does not uncheck it.
+fn selectionState(node: *const Node) ?bool {
+    if (eql(node.role, "radio")) if (node.checked) |checked| return checked == .true;
+    return node.selected;
 }
 
 /// Whether it has text that a client can move through. Without a caret there
@@ -1146,6 +1165,7 @@ fn can(node: *const Node, accepts: osc508.Accepts, action: []const u8) bool {
 
 /// UI Automation's ToggleState, or null for what cannot be toggled.
 fn toggleState(node: *const Node) ?i32 {
+    if (eql(node.role, "radio")) return null;
     if (node.checked) |checked| return switch (checked) {
         .false => 0,
         .true => 1,
@@ -1467,6 +1487,53 @@ test "semantic tree: a switch is a button that says that it is a switch" {
         try testing.expect(found.flags.toggle);
         try testing.expectEqual(state, found.toggle_state);
     }
+}
+
+test "semantic tree: a radio button is selected, not toggled" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":4,"name":"t","nodes":[
+        \\{"id":1,"role":"listbox","children":[2,6]},
+        \\{"id":2,"role":"radiogroup","label":"Theme","children":[3,4,5]},
+        \\{"id":3,"role":"radio","label":"Light","checked":false,"actions":["click"]},
+        \\{"id":4,"role":"radio","label":"Dark","checked":true,"actions":["click"]},
+        \\{"id":5,"role":"radio","label":"Custom","actions":["click"]},
+        \\{"id":6,"role":"option","label":"Other","selected":true,"actions":["click"]}]}
+    , .{},
+        \\structure
+        \\4 focus_changed
+    );
+    for ([_]u32{ 3, 4 }, [_]bool{ false, true }) |id, selected| {
+        const found = try t.infoOf(id);
+        try testing.expectEqual(ControlType.radio_button, found.control_type);
+        try testing.expect(found.flags.selection_item and !found.flags.toggle and !found.flags.invoke);
+        try testing.expectEqual(selected, found.flags.selected);
+        try testing.expect((try t.tree.container(t.ref(id))).?.eql(t.ref(2)));
+    }
+    // Nobody knows whether this one is checked.
+    const unknown = (try t.infoOf(5)).flags;
+    try testing.expect(!unknown.selection_item and !unknown.toggle and unknown.invoke);
+    // The group has its own, and the list around it only what is no radio button.
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]u32{ 2, 1 }, [_]u32{ 4, 6 }) |id, expected| {
+        const found = try t.tree.selection(arena.allocator(), t.ref(id));
+        try testing.expectEqual(1, found.len);
+        try testing.expect(found[0].eql(t.ref(expected)));
+    }
+    try testing.expect((try t.tree.container(t.ref(6))).?.eql(t.ref(1)));
+    try t.expect(
+        \\{"seq":2,"focus":3,"nodes":[
+        \\{"id":3,"role":"radio","label":"Light","checked":true,"actions":["click"]},
+        \\{"id":4,"role":"radio","label":"Dark","checked":false,"actions":["click"]}]}
+    , .{ .key = .moves },
+        \\3 is_selected 0 1
+        \\3 selected
+        \\4 is_selected 1 0
+        \\4 removed_from_selection
+        \\3 focus_changed
+    );
 }
 
 test "semantic tree: a program without a tree speaks through an element of its own" {

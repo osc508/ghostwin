@@ -71,17 +71,20 @@ function Message([string]$head, $data) {
     $json = ConvertTo-Json $data -Compress -Depth 9
     Send ("$e]508;$head;" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=') + [char]27 + '\')
 }
-$e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $script:seq = 0; $script:name = 'gr' + [char]0xFC + 'n'
+$e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $script:theme = 61; $script:seq = 0; $script:name = 'gr' + [char]0xFC + 'n'
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 20, 5, 6, 7 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 20, 5, 6, 7, 8 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
         @{ id = 5; role = 'switch'; label = 'Line numbers'; checked = $true; actions = @('click') },
         @{ id = 6; role = 'switch'; label = 'Word wrap'; checked = $false; actions = @('click') },
         @{ id = 7; role = 'button'; label = 'Bold'; pressed = $true; actions = @('click') },
+        @{ id = 8; role = 'radiogroup'; label = 'Theme'; children = 60, 61 },
+        @{ id = 60; role = 'radio'; label = 'Light'; checked = ($script:theme -eq 60); actions = @('click') },
+        @{ id = 61; role = 'radio'; label = 'Dark'; checked = ($script:theme -eq 61); actions = @('click') },
         @{ id = 20; role = 'grid'; label = 'People'; rows = 9; children = 30, 40, 50 },
         @{ id = 30; role = 'row'; children = 31, 32 }, @{ id = 31; role = 'columnheader'; label = 'Name' }, @{ id = 32; role = 'columnheader'; label = 'City' },
         @{ id = 40; role = 'row'; children = 41, 42 }, @{ id = 41; role = 'rowheader'; label = 'Ada Berg' }, @{ id = 42; role = 'gridcell'; label = 'Oslo' },
@@ -103,7 +106,8 @@ while (($n = $in.Read($buffer, 0, 4096)) -gt 0) {
             if ($p[0] -eq '2') { Tree }
             if ($p[0] -eq '4') {
                 [IO.File]::AppendAllText($log, "action $($p[2]) $($p[3])`n")
-                if ([int]$p[2] -ge 10) { $script:at = [int]$p[2] - 10; Tree }
+                if ([int]$p[2] -ge 60) { $script:theme = [int]$p[2]; Tree }
+                elseif ([int]$p[2] -ge 10) { $script:at = [int]$p[2] - 10; Tree }
             }
         } elseif ($matches[2]) {
             $parts = $matches[2].Split(';'); $data = $parts[1]; while ($data.Length % 4) { $data += '=' }
@@ -140,7 +144,7 @@ try {
     Assert-Equal $root.Current.Name 'Picker' 'the tree is under the pane'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
-    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold' 'its elements are in order'
+    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme' 'its elements are in order'
     Assert-True ($walker.GetParent((Element-Of 12)) -eq (Element-Of 3)) 'an option is in its list'
     Assert-True (-not (Has-Pattern ($automation::FromHandle($pane)) 'Text')) 'the text of the screen is out of the way'
 
@@ -188,6 +192,18 @@ try {
     Assert-Equal (Toggle-Of 6) "$switch, Off" 'and so does one that is off'
     Assert-Equal (Toggle-Of 7) "$button, On" 'a toggle button does not'
     Assert-True ($button -cne 'toggle switch') 'and has the usual word'
+
+    # Radio buttons. They are selected, not toggled, and their group says which one is.
+    $light = Element-Of 60
+    Assert-Equal $light.Current.ControlType.ProgrammaticName 'ControlType.RadioButton' 'a radio button is one'
+    Assert-True (-not (Has-Pattern $light 'Toggle') -and -not (Has-Pattern $light 'Invoke')) 'and cannot be toggled'
+    Assert-True (-not (Pattern-Of $light 'SelectionItem').Current.IsSelected) 'one that is not checked is not selected'
+    Assert-True (Pattern-Of (Element-Of 61) 'SelectionItem').Current.IsSelected 'one that is checked is'
+    Assert-Equal (Pattern-Of $light 'SelectionItem').Current.SelectionContainer.Current.Name 'Theme' 'it belongs to its group'
+    Assert-Equal @((Pattern-Of (Element-Of 8) 'Selection').Current.GetSelection())[0].Current.Name 'Dark' 'which says what is selected'
+    (Pattern-Of $light 'SelectionItem').Select()
+    Wait-For { (Asked) -match 'action 60 1\n' } 'selecting a radio button clicks it in the program'
+    Wait-For { (Pattern-Of $light 'SelectionItem').Current.IsSelected } 'and then it is selected'
 
     # A table. A cell says where it is and which headers it has.
     function Names($elements) { @($elements | ForEach-Object { $_.Current.Name }) -join ', ' }
