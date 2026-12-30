@@ -184,6 +184,26 @@ const Pace = struct {
     }
 };
 
+/// How long what a program has to say waits after the focus has moved, because
+/// a screen reader would cut it off to say what has the focus now. When the
+/// focus leaves a menu, JAWS only starts on that after 250 to 300 ms.
+const FocusGap = struct {
+    until: u64 = 0,
+
+    const gap = 150;
+    const gap_after_menu = 500;
+
+    /// An earlier wait still holds when the focus moves on during it.
+    fn moved(self: *FocusGap, now: u64, leaves_menu: bool) void {
+        self.until = @max(self.until, now + @as(u64, if (leaves_menu) gap_after_menu else gap));
+    }
+
+    /// How long to wait, in milliseconds.
+    fn wait(self: FocusGap, now: u64) u64 {
+        return self.until -| now;
+    }
+};
+
 /// A tree as of an update. Everything in it is in `arena`.
 const View = struct {
     arena: ArenaAllocator,
@@ -231,7 +251,9 @@ has_speaker: bool = false,
 /// The element with the focus. The pane itself if that has it, or if nothing
 /// in the pane does.
 focus: Ref = .pane,
-focus_at: u64 = 0,
+focus_gap: FocusGap = .{},
+/// Whether that is a menu item. The view may have lost it by the time it moves.
+focus_in_menu: bool = false,
 /// The name of it that clients know.
 focus_name: std.ArrayList(u8) = .empty,
 focus_name_pace: Pace = .{},
@@ -493,7 +515,7 @@ fn updateShown(
     // Ticking an item often changes a count too. A screen reader says the
     // count first, unless it comes a little later.
     if (before) |b| if (focus == self.focus.id) if (b.get(focus)) |was| {
-        if (was.checked != view.get(focus).?.checked) self.quiet_until = input.now + 150;
+        if (was.checked != view.get(focus).?.checked) self.quiet_until = @max(self.quiet_until, input.now + 150);
     };
     try self.setFocus(if (input.pane_focused) view.ref(focus).? else .pane, input, events);
     if (before) |b| try addUnchecked(events, b, view);
@@ -572,8 +594,13 @@ fn updateLive(
 
 fn setFocus(self: *SemanticTree, ref: Ref, input: Input, events: *Events) Allocator.Error!void {
     if (self.focus.eql(ref)) return;
+    const leaves_menu = self.focus_in_menu;
+    self.focus_in_menu = if (ref.id == 0) false else self.view.?.nodes.getPtr(ref.id).?.type == .menu_item;
     self.focus = ref;
-    self.focus_at = input.now;
+    self.focus_gap.moved(input.now, leaves_menu and !self.focus_in_menu);
+    // Live regions are looked at again after the longer wait, so only what
+    // they say by then is said.
+    if (leaves_menu and !self.focus_in_menu) self.quiet_until = @max(self.quiet_until, self.focus_gap.until);
     self.focus_name_pace = .{};
     if (ref.id != 0) {
         const view = &self.view.?;
@@ -614,9 +641,8 @@ fn announce(self: *SemanticTree, input: Input, events: *Events, wait: *Wait) All
     // Everything goes in one notification, and not right after another. Of
     // several at the same moment, UI Automation only passes the first on to
     // clients that let it coalesce events, as NVDA does. What comes with a
-    // new focus is held back too, or the new focus would cut it off.
-    const gap_after_focus = 150;
-    const ms = @max(self.news_pace.wait(input.now, input.now), (self.focus_at + gap_after_focus) -| input.now);
+    // new focus is held back too.
+    const ms = @max(self.news_pace.wait(input.now, input.now), self.focus_gap.wait(input.now));
     if (ms > 0) return wait.atMost(ms);
     self.news_pace.said_at = input.now;
 
@@ -1410,6 +1436,43 @@ test "semantic tree: a pane without the focus is silent" {
     // The node gets the focus together with the pane.
     try t.expect("", .{ .gained_focus = true }, "3 focus_changed");
     try t.expect("", .{ .focused = false }, "");
+}
+
+test "semantic tree: a status waits longer when the focus leaves a menu" {
+    var gap: FocusGap = .{};
+    try testing.expectEqual(0, gap.wait(5000));
+    gap.moved(5000, false);
+    try testing.expectEqual(150, gap.wait(5000));
+    gap.moved(6000, true);
+    try testing.expectEqual(500, gap.wait(6000));
+    // Another move does not shorten it.
+    gap.moved(6010, false);
+    try testing.expectEqual(490, gap.wait(6010));
+    try testing.expectEqual(0, gap.wait(6500));
+
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":4,"name":"Files","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,5]},
+        \\{"id":2,"role":"button","label":"New"},
+        \\{"id":3,"role":"menu","label":"New","children":[4]},
+        \\{"id":4,"role":"menuitem","label":"Folder"},
+        \\{"id":5,"role":"status","label":"Ready"}]}
+    , .{}, "structure\n4 focus_changed");
+    // The menu closes and the status changes twice. Only the latest is said.
+    try t.expect(
+        \\{"seq":2,"focus":2,"removed":[3],"nodes":[
+        \\{"id":1,"role":"group","children":[2,5]},
+        \\{"id":5,"role":"status","label":"Creating"}]}
+    , .{ .key = .other }, "structure\n2 focus_changed\n5 name 'Ready' 'Creating'");
+    try testing.expectEqual(500, t.wait);
+    try t.expect(
+        \\{"seq":3,"nodes":[{"id":5,"role":"status","label":"Folder created"}]}
+    , .{ .after = 200 }, "5 name 'Creating' 'Folder created'");
+    try testing.expectEqual(300, t.wait);
+    try t.expect("", .{ .after = 300 }, "2 all 'Folder created'");
+    try testing.expectEqual(null, t.wait);
 }
 
 test "semantic tree: status messages wait for the focus and for each other" {
