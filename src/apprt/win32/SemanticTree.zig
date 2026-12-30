@@ -434,12 +434,22 @@ fn addChanges(
     if (was.expanded != null and is.expanded != null)
         try addInteger(events, ref, .expand_state, expandState(was), expandState(is));
     const selected = selectionState(is) orelse false;
-    if ((selectionState(was) orelse false) != selected) {
+    // A radio button that is no longer checked waits for addUnchecked.
+    if ((selectionState(was) orelse false) != selected and (selected or !eql(is.role, "radio"))) {
         try addInteger(events, ref, .is_selected, @intFromBool(!selected), @intFromBool(selected));
-        if (selected)
-            try events.add(.{ .plain = .{ .ref = ref, .id = .selected } })
-        else if (eql(is.role, "radio"))
-            try events.add(.{ .plain = .{ .ref = ref, .id = .removed_from_selection } });
+        if (selected) try events.add(.{ .plain = .{ .ref = ref, .id = .selected } });
+    }
+}
+
+/// The radio buttons that are no longer checked. This goes after the focus,
+/// because Narrator says "non-selected" about one that still has it.
+fn addUnchecked(events: *Events, before: *const View, now: *const View) Allocator.Error!void {
+    for (now.order.items) |is| {
+        const ref = now.ref(is.id).?;
+        if (!eql(is.role, "radio") or !ref.eql(before.ref(is.id) orelse continue)) continue;
+        if (!(selectionState(before.get(is.id).?) orelse false) or (selectionState(is) orelse false)) continue;
+        try addInteger(events, ref, .is_selected, 1, 0);
+        try events.add(.{ .plain = .{ .ref = ref, .id = .removed_from_selection } });
     }
 }
 
@@ -486,6 +496,7 @@ fn updateShown(
         if (was.checked != view.get(focus).?.checked) self.quiet_until = input.now + 150;
     };
     try self.setFocus(if (input.pane_focused) view.ref(focus).? else .pane, input, events);
+    if (before) |b| try addUnchecked(events, b, view);
 
     // Names come after the focus, so that a screen reader does not say the
     // new name of something the user has just left.
@@ -1530,9 +1541,20 @@ test "semantic tree: a radio button is selected, not toggled" {
     , .{ .key = .moves },
         \\3 is_selected 0 1
         \\3 selected
+        \\3 focus_changed
         \\4 is_selected 1 0
         \\4 removed_from_selection
-        \\3 focus_changed
+    );
+    // Also if the focus stays.
+    try t.expect(
+        \\{"seq":3,"nodes":[
+        \\{"id":3,"role":"radio","label":"Light","checked":false,"actions":["click"]},
+        \\{"id":4,"role":"radio","label":"Dark","checked":true,"actions":["click"]}]}
+    , .{},
+        \\4 is_selected 0 1
+        \\4 selected
+        \\3 is_selected 1 0
+        \\3 removed_from_selection
     );
 }
 
