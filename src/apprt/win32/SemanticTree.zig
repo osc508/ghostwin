@@ -512,10 +512,12 @@ fn updateShown(
         focus = id;
     };
 
-    // Ticking an item often changes a count too. A screen reader says the
-    // count first, unless it comes a little later.
+    // Ticking an item often changes a count too, and opening something a
+    // status. A screen reader says those first, or only those, unless they
+    // come a little later.
     if (before) |b| if (focus == self.focus.id) if (b.get(focus)) |was| {
-        if (was.checked != view.get(focus).?.checked) self.quiet_until = @max(self.quiet_until, input.now + 150);
+        const is = view.get(focus).?;
+        if (was.checked != is.checked or was.expanded != is.expanded) self.quiet_until = @max(self.quiet_until, input.now + 150);
     };
     try self.setFocus(if (input.pane_focused) view.ref(focus).? else .pane, input, events);
     if (before) |b| try addUnchecked(events, b, view);
@@ -1473,6 +1475,23 @@ test "semantic tree: a status waits longer when the focus leaves a menu" {
     try testing.expectEqual(300, t.wait);
     try t.expect("", .{ .after = 300 }, "2 all 'Folder created'");
     try testing.expectEqual(null, t.wait);
+}
+
+test "semantic tree: a status waits when the focus opens or closes" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"Agent","nodes":[
+        \\{"id":1,"role":"group","children":[2,3]},
+        \\{"id":2,"role":"button","label":"Output","expanded":false},
+        \\{"id":3,"role":"status","label":"Ready"}]}
+    , .{}, "structure\n2 focus_changed");
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"button","label":"Output","expanded":true},
+        \\{"id":3,"role":"status","label":"Showing 2 lines"}]}
+    , .{ .key = .other }, "2 expand_state 0 1\n3 name 'Ready' 'Showing 2 lines'");
+    try testing.expectEqual(150, t.wait);
+    try t.expect("", .{ .after = 150 }, "2 all 'Showing 2 lines'");
 }
 
 test "semantic tree: status messages wait for the focus and for each other" {
