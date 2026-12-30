@@ -39,6 +39,15 @@ function Element-Of([int]$id) {
     $condition = New-Object System.Windows.Automation.PropertyCondition($automation::AutomationIdProperty, "osc508-$id")
     $automation::FromHandle($pane).FindFirst('Descendants', $condition)
 }
+# The usual search passes over what is left out of the view that screen readers use.
+function Element-Left-Out([int]$id) {
+    $request = New-Object System.Windows.Automation.CacheRequest
+    $request.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition
+    $active = $request.Activate()
+    try { $element = Element-Of $id } finally { $active.Dispose() }
+    if (-not $element) { throw "element $id is not there at all" }
+    $element
+}
 function Pattern-Of($element, [string]$name) {
     $pattern = $null
     [void]$element.TryGetCurrentPattern(([Type]"System.Windows.Automation.${name}Pattern")::Pattern, [ref]$pattern)
@@ -75,7 +84,7 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
@@ -84,6 +93,9 @@ function Tree {
         @{ id = 6; role = 'switch'; label = 'Word wrap'; checked = $false; actions = @('click') },
         @{ id = 7; role = 'button'; label = 'Bold'; pressed = $true; actions = @('click') },
         @{ id = 8; role = 'radiogroup'; label = 'Theme'; children = 60, 61 },
+        @{ id = 80; role = 'paragraph'; children = 81, 82, 83 },
+        @{ id = 81; role = 'text'; label = 'You can' }, @{ id = 82; role = 'link'; label = 'work offline'; actions = @('click') }, @{ id = 83; role = 'text'; label = 'in between.' },
+        @{ id = 84; role = 'paragraph'; label = 'Both versions stay.'; children = @(85) }, @{ id = 85; role = 'link'; label = 'both versions'; actions = @('click') },
         @{ id = 60; role = 'radio'; label = 'Light'; checked = ($script:theme -eq 60); actions = @('click') },
         @{ id = 61; role = 'radio'; label = 'Dark'; checked = ($script:theme -eq 61); actions = @('click') },
         @{ id = 20; role = 'grid'; label = 'People'; rows = 9; children = 30, 40, 50 },
@@ -145,7 +157,7 @@ try {
     Assert-Equal $root.Current.Name 'Picker' 'the tree is under the pane'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
-    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme' 'its elements are in order'
+    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme, ControlType.Text You can, ControlType.Hyperlink work offline, ControlType.Text in between., ControlType.Text Both versions stay.' 'its elements are in order'
     Assert-True ($walker.GetParent((Element-Of 12)) -eq (Element-Of 3)) 'an option is in its list'
     Assert-True (-not (Has-Pattern ($automation::FromHandle($pane)) 'Text')) 'the text of the screen is out of the way'
 
@@ -236,8 +248,14 @@ try {
     Assert-Equal (Names $header.GetColumnHeaderItems()) 'Name' 'a row header has a column header'
     Assert-Equal (Names $header.GetRowHeaderItems()) '' 'and is not its own'
     Assert-True (-not (Has-Pattern (Element-Of 50) 'GridItem')) 'a row is not a cell'
-    Assert-True (-not (Element-Of 40).Current.IsControlElement) 'a row without a name is left out'
+    Assert-True (-not (Element-Left-Out 40).Current.IsControlElement) 'a row without a name is left out'
     Assert-True (Element-Of 50).Current.IsControlElement 'a row with one is not'
+
+    # Narrator skips text that is inside other text, so a paragraph with a link in it is a group.
+    $paragraph = Element-Left-Out 80
+    Assert-Equal $paragraph.Current.ControlType.ProgrammaticName 'ControlType.Group' 'a paragraph that only holds others is a group'
+    Assert-True (-not $paragraph.Current.IsControlElement -and -not $paragraph.Current.IsContentElement) 'and is left out'
+    Assert-Equal $walker.GetParent((Element-Of 85)).Current.Name 'Both versions stay.' 'one with a label is not'
 
     # Places. Rows are one cell apart, and a point finds what is there.
     $a = $alpha.Current.BoundingRectangle; $b = (Element-Of 11).Current.BoundingRectangle

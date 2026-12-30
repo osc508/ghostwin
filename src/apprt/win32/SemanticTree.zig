@@ -106,6 +106,13 @@ pub const ControlType = enum(i32) {
         // A combo box that takes typing is an edit control, as the one inside
         // a native combo box is. NVDA echoes typing in nothing else.
         if (eql(node.role, "combobox") and isTextField(node)) return .edit;
+        // Narrator skips text elements inside another one, and only read the
+        // links between them. As in Chromium, a paragraph that only holds
+        // others is a group. Without a name it is left out, so what is in it
+        // is read as if it were next to what is around it. One with words of
+        // its own is still text, because the name of a group could be said
+        // each time the focus comes into it.
+        if (isParagraphOfNodes(node)) return .group;
         return roles.get(node.role) orelse .group;
     }
 };
@@ -1187,6 +1194,17 @@ fn isTextField(node: *const Node) bool {
         (eql(node.role, "combobox") and (node.value != null or node.sel != null) and !node.readonly);
 }
 
+/// Whether it is a paragraph that only holds others together, such as a
+/// sentence with a link in it.
+fn isParagraphOfNodes(node: *const Node) bool {
+    return eql(node.role, "paragraph") and node.children.len > 0 and node.labelled_by.len == 0 and
+        isEmpty(node.label) and isEmpty(node.value);
+}
+
+fn isEmpty(text: ?[]const u8) bool {
+    return if (text) |t| t.len == 0 else true;
+}
+
 pub fn isSpinButton(node: *const Node) bool {
     return eql(node.role, "spinbutton") and node.num != null;
 }
@@ -1776,6 +1794,33 @@ test "semantic tree: a spin button's number is its value too" {
     try t.expect(
         \\{"seq":3,"nodes":[{"id":4,"role":"spinbutton","label":"Day","num":2,"value":"Tuesday"}]}
     , .{ .key = .other }, "4 value 'Monday' 'Tuesday'\n4 range_value 1 2");
+}
+
+test "semantic tree: a paragraph that only holds others is left out" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":4,"name":"t","nodes":[
+        \\{"id":1,"role":"region","label":"Help","children":[2,6,7,9,11]},
+        \\{"id":2,"role":"paragraph","children":[3,4,5]},
+        \\{"id":3,"role":"text","label":"You can "},
+        \\{"id":4,"role":"link","label":"work offline","actions":["click"]},
+        \\{"id":5,"role":"text","label":" in between."},
+        \\{"id":6,"role":"paragraph","value":"Only text."},
+        \\{"id":7,"role":"paragraph","label":"Both stay.","children":[8]},
+        \\{"id":8,"role":"link","label":"both"},
+        \\{"id":9,"role":"paragraph","labelled_by":[3],"children":[10]},
+        \\{"id":10,"role":"link","label":"it"},
+        \\{"id":11,"role":"paragraph"}]}
+    , .{}, "structure\n4 focus_changed");
+    const paragraph = try t.infoOf(2);
+    try testing.expectEqual(ControlType.group, paragraph.control_type);
+    try testing.expect(!paragraph.flags.control);
+    for ([_]u32{ 3, 5, 6, 7, 9, 11 }) |id| {
+        const found = try t.infoOf(id);
+        try testing.expectEqual(ControlType.text, found.control_type);
+        try testing.expect(found.flags.control);
+    }
 }
 
 test "semantic tree: numbers as text" {
