@@ -75,10 +75,13 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 20 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 20, 5, 6, 7 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
+        @{ id = 5; role = 'switch'; label = 'Line numbers'; checked = $true; actions = @('click') },
+        @{ id = 6; role = 'switch'; label = 'Word wrap'; checked = $false; actions = @('click') },
+        @{ id = 7; role = 'button'; label = 'Bold'; pressed = $true; actions = @('click') },
         @{ id = 20; role = 'grid'; label = 'People'; rows = 9; children = 30, 40, 50 },
         @{ id = 30; role = 'row'; children = 31, 32 }, @{ id = 31; role = 'columnheader'; label = 'Name' }, @{ id = 32; role = 'columnheader'; label = 'City' },
         @{ id = 40; role = 'row'; children = 41, 42 }, @{ id = 41; role = 'rowheader'; label = 'Ada Berg' }, @{ id = 42; role = 'gridcell'; label = 'Oslo' },
@@ -137,7 +140,7 @@ try {
     Assert-Equal $root.Current.Name 'Picker' 'the tree is under the pane'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
-    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.DataGrid People' 'its elements are in order'
+    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold' 'its elements are in order'
     Assert-True ($walker.GetParent((Element-Of 12)) -eq (Element-Of 3)) 'an option is in its list'
     Assert-True (-not (Has-Pattern ($automation::FromHandle($pane)) 'Text')) 'the text of the screen is out of the way'
 
@@ -176,6 +179,15 @@ try {
     Assert-Equal "$($slider.Current.Value) of $($slider.Current.Maximum)" '5 of 10' 'a slider has a number'
     $slider.SetValue(6)
     Wait-For { (Asked) -match 'action 4 5\n' } 'a client can move a slider by a step'
+
+    # Buttons that can be toggled. Only a switch says what it is, and only in English.
+    function Toggle-Of([int]$id) { $e = Element-Of $id; "$($e.Current.LocalizedControlType), $((Pattern-Of $e 'Toggle').Current.ToggleState)" }
+    $button = (Element-Of 7).Current.LocalizedControlType
+    $switch = if ((Get-UICulture).TwoLetterISOLanguageName -eq 'en') { 'toggle switch' } else { $button }
+    Assert-Equal (Toggle-Of 5) "$switch, On" 'a switch that is on says that it is a switch'
+    Assert-Equal (Toggle-Of 6) "$switch, Off" 'and so does one that is off'
+    Assert-Equal (Toggle-Of 7) "$button, On" 'a toggle button does not'
+    Assert-True ($button -cne 'toggle switch') 'and has the usual word'
 
     # A table. A cell says where it is and which headers it has.
     function Names($elements) { @($elements | ForEach-Object { $_.Current.Name }) -join ', ' }

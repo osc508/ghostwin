@@ -56,6 +56,7 @@ struct NodeInfo {
         range_value = 1 << 19,
         readonly = 1 << 20,
         range_readonly = 1 << 21,
+        toggle_switch = 1 << 22,
     };
     INT32 control_type;
     UINT32 flags;
@@ -721,6 +722,13 @@ public:
         if (FAILED(hr)) return hr;
         switch (id) {
         case UIA_ControlTypePropertyId: set_int(result, info.control_type); break;
+        // A switch is a button that can be toggled, with the words that Windows
+        // uses for its own switches. Everything else keeps the words of UI
+        // Automation, and so does a switch where those aren't in English.
+        case UIA_LocalizedControlTypePropertyId:
+            if (info.is(NodeInfo::toggle_switch) && PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH)
+                return set_string(result, SysAllocString(L"toggle switch"));
+            break;
         case UIA_IsControlElementPropertyId:
         case UIA_IsContentElementPropertyId: set_bool(result, info.is(NodeInfo::control)); break;
         case UIA_IsEnabledPropertyId: set_bool(result, info.is(NodeInfo::enabled)); break;

@@ -740,7 +740,9 @@ pub const Info = extern struct {
         readonly: bool = true,
         /// The user cannot change its number.
         range_readonly: bool = true,
-        _: u10 = 0,
+        /// UI Automation has no control type for one, so it is a button.
+        toggle_switch: bool = false,
+        _: u9 = 0,
     };
 };
 
@@ -785,6 +787,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .range_value = node.num != null,
             .readonly = node.readonly or !text_field,
             .range_readonly = !can(node, accepts, "set_value") and !can(node, accepts, "increment"),
+            .toggle_switch = eql(role, "switch"),
         },
         .pos = count(node.pos),
         .size = count(node.size),
@@ -1442,6 +1445,28 @@ test "semantic tree: a text field keeps the focus while the user moves through i
         \\2 text_selection_changed
         \\2 all 'beta'
     );
+}
+
+test "semantic tree: a switch is a button that says that it is a switch" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4]},
+        \\{"id":2,"role":"switch","label":"Line numbers","checked":true,"actions":["click"]},
+        \\{"id":3,"role":"switch","label":"Word wrap","checked":false,"actions":["click"]},
+        \\{"id":4,"role":"button","label":"Bold","pressed":true,"actions":["click"]}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    for ([_]u32{ 2, 3, 4 }, [_]bool{ true, true, false }, [_]i32{ 1, 0, 1 }) |id, is_switch, state| {
+        const found = try t.infoOf(id);
+        try testing.expectEqual(ControlType.button, found.control_type);
+        try testing.expectEqual(is_switch, found.flags.toggle_switch);
+        try testing.expect(found.flags.toggle);
+        try testing.expectEqual(state, found.toggle_state);
+    }
 }
 
 test "semantic tree: a program without a tree speaks through an element of its own" {
