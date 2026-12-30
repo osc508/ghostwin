@@ -75,10 +75,11 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 20, 5, 6, 7, 8 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
+        @{ id = 9; role = 'spinbutton'; label = 'Hours'; num = 7; min = 0; max = 23; actions = @('increment', 'decrement') },
         @{ id = 5; role = 'switch'; label = 'Line numbers'; checked = $true; actions = @('click') },
         @{ id = 6; role = 'switch'; label = 'Word wrap'; checked = $false; actions = @('click') },
         @{ id = 7; role = 'button'; label = 'Bold'; pressed = $true; actions = @('click') },
@@ -144,7 +145,7 @@ try {
     Assert-Equal $root.Current.Name 'Picker' 'the tree is under the pane'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
-    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme' 'its elements are in order'
+    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme' 'its elements are in order'
     Assert-True ($walker.GetParent((Element-Of 12)) -eq (Element-Of 3)) 'an option is in its list'
     Assert-True (-not (Has-Pattern ($automation::FromHandle($pane)) 'Text')) 'the text of the screen is out of the way'
 
@@ -183,6 +184,19 @@ try {
     Assert-Equal "$($slider.Current.Value) of $($slider.Current.Maximum)" '5 of 10' 'a slider has a number'
     $slider.SetValue(6)
     Wait-For { (Asked) -match 'action 4 5\n' } 'a client can move a slider by a step'
+
+    Assert-True (-not (Has-Pattern (Element-Of 4) 'Value')) 'and only a number'
+
+    # JAWS needs a spin button's number as text too.
+    $hours = Element-Of 9
+    Assert-Equal (Pattern-Of $hours 'RangeValue').Current.Value 7.0 'a spin button has a number'
+    Assert-Equal (Pattern-Of $hours 'Value').Current.Value '7' 'and the same as text'
+    Assert-True (-not (Pattern-Of $hours 'Value').Current.IsReadOnly) 'which can be changed'
+    (Pattern-Of $hours 'Value').SetValue('9')
+    Wait-For { (Asked) -match 'action 9 5\n' } 'a client can move a spin button by a step with text'
+    $refused = $false
+    try { (Pattern-Of $hours 'Value').SetValue('noon') } catch { $refused = $true }
+    Assert-True $refused 'but not with text that is not a number'
 
     # Buttons that can be toggled. Only a switch says what it is, and only in English.
     function Toggle-Of([int]$id) { $e = Element-Of $id; "$($e.Current.LocalizedControlType), $((Pattern-Of $e 'Toggle').Current.ToggleState)" }

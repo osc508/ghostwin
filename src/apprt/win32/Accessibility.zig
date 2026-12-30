@@ -1146,7 +1146,7 @@ const exports = struct {
                 c.result.* = try utf8ToBstr(switch (c.which) {
                     .name => try a.tree.name(tmp, c.ref),
                     .help => try a.tree.help(tmp, c.ref),
-                    .value => (try a.tree.nodeOf(c.ref)).value orelse "",
+                    .value => try a.tree.valueOf(tmp, c.ref),
                 });
                 return S_OK;
             }
@@ -1258,21 +1258,18 @@ const exports = struct {
             else => E_INVALIDARG,
         };
         defer alloc.free(value);
+        const number = number: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const node = self.tree.nodeOf(ref) catch |err| return hresult(err);
+            break :number SemanticTree.isSpinButton(node);
+        };
+        if (number) return setNumber(self, ref, SemanticTree.parseNumber(value) orelse return E_INVALIDARG);
         return self.act(ref, .{ .set_value = value });
     }
 
     export fn ghostty_accessibility_node_set_number(self: *Accessibility, ref: Ref, value: f64) i32 {
-        const hr = self.act(ref, .{ .set_number = value });
-        if (hr != UIA_E_NOTSUPPORTED) return hr;
-        // Most programs can only take a step.
-        const now = now: {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            const node = self.tree.nodeOf(ref) catch |err| return hresult(err);
-            break :now node.num orelse 0;
-        };
-        if (value == now) return S_OK;
-        return self.act(ref, .{ .standard = if (value > now) .increment else .decrement });
+        return setNumber(self, ref, value);
     }
 
     /// Ask the program to select a range, or to move the caret to an empty one.
@@ -1295,6 +1292,20 @@ fn act(self: *Accessibility, ref: Ref, action: terminal.osc508.Action) i32 {
         return E_OUTOFMEMORY;
     };
     return if (sent) S_OK else UIA_E_NOTSUPPORTED;
+}
+
+fn setNumber(self: *Accessibility, ref: Ref, value: f64) i32 {
+    const hr = self.act(ref, .{ .set_number = value });
+    if (hr != UIA_E_NOTSUPPORTED) return hr;
+    // Most programs can only take a step.
+    const now = now: {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const node = self.tree.nodeOf(ref) catch |err| return hresult(err);
+        break :now node.num orelse 0;
+    };
+    if (value == now) return S_OK;
+    return self.act(ref, .{ .standard = if (value > now) .increment else .decrement });
 }
 
 /// Run `body` on the program's tree, with memory for the call, and return an

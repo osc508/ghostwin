@@ -442,6 +442,8 @@ fn addChanges(
     // this one does not.
     try addString(events, ref, .help_text, try helpText(tmp, before, was), try helpText(tmp, now, is));
     try addInteger(events, ref, .is_enabled, @intFromBool(!was.disabled), @intFromBool(!is.disabled));
+    // Not for a spin button's number, because Narrator would say it twice, for
+    // this and for the range value.
     if (was.value != null and is.value != null)
         try addString(events, ref, .value, was.value.?, is.value.?);
     if (hasText(was) and hasText(is)) {
@@ -796,6 +798,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
     const accepts = view.snapshot.accepts;
     const role = node.role;
     const text_field = isTextField(node);
+    const range_readonly = !can(node, accepts, "set_value") and !can(node, accepts, "increment");
     const focused = ref.eql(self.focus);
     const named = (try self.name(tmp, ref)).len > 0;
     const toggle = toggleState(node);
@@ -825,13 +828,15 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .multiselectable = node.multiselectable,
             .expandable = node.expanded != null,
             .scroll_item = can(node, accepts, "scroll_into_view"),
+            // JAWS does not say the number of a spin button that only has a
+            // range value. Chromium gives it both too.
             // A value that is the name already would be said twice.
-            .value = text_field or
+            .value = text_field or isSpinButton(node) or
                 (!hasText(node) and node.value != null and (node.label != null or node.labelled_by.len > 0)),
             .text = hasText(node),
             .range_value = node.num != null,
-            .readonly = node.readonly or !text_field,
-            .range_readonly = !can(node, accepts, "set_value") and !can(node, accepts, "increment"),
+            .readonly = if (isSpinButton(node)) range_readonly else node.readonly or !text_field,
+            .range_readonly = range_readonly,
             .toggle_switch = eql(role, "switch"),
         },
         .pos = count(node.pos),
@@ -845,6 +850,32 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
         .max = node.max orelse 100,
         .step = node.step orelse 1,
     };
+}
+
+/// What the value is in words. A spin button is a field with a number in it, so
+/// without words of its own it is the number. The text may point into the tree.
+pub fn valueOf(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const u8 {
+    const node = try self.nodeOf(ref);
+    if (node.value) |value| return value;
+    return if (isSpinButton(node)) plainNumber(tmp, node.num.?) else "";
+}
+
+/// 7 rather than 7.0 and 0.3 rather than 0.30000000000000004, in any language:
+/// 15 digits, without the zeros at the end.
+fn plainNumber(tmp: Allocator, number: f64) Allocator.Error![]const u8 {
+    if (number == 0 or !std.math.isFinite(number)) return "0";
+    const magnitude: i32 = @intFromFloat(@floor(@log10(@abs(number))));
+    const decimals: usize = @intCast(std.math.clamp(14 - magnitude, 0, 330));
+    const text = try std.fmt.allocPrint(tmp, "{d:.[1]}", .{ number, decimals });
+    if (decimals == 0) return text;
+    return std.mem.trimEnd(u8, std.mem.trimEnd(u8, text, "0"), ".");
+}
+
+/// The other way around, or null if there is anything else in the text.
+pub fn parseNumber(text: []const u8) ?f64 {
+    if (std.mem.findNone(u8, text, "0123456789.-+eE") != null) return null;
+    const number = std.fmt.parseFloat(f64, text) catch return null;
+    return if (std.math.isFinite(number)) number else null;
 }
 
 fn count(value: ?u32) i32 {
@@ -1156,6 +1187,10 @@ fn isTextField(node: *const Node) bool {
         (eql(node.role, "combobox") and (node.value != null or node.sel != null) and !node.readonly);
 }
 
+pub fn isSpinButton(node: *const Node) bool {
+    return eql(node.role, "spinbutton") and node.num != null;
+}
+
 fn isTable(node: *const Node) bool {
     return isAny(node.role, &.{ "table", "grid" });
 }
@@ -1369,6 +1404,12 @@ const TestTree = struct {
         var arena: ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         return self.tree.info(arena.allocator(), self.ref(id));
+    }
+
+    fn expectValue(self: *TestTree, id: u32, expected: []const u8) !void {
+        var arena: ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectEqualStrings(expected, try self.tree.valueOf(arena.allocator(), self.ref(id)));
     }
 
     fn expectPlace(self: *TestTree, id: u32, expected: ?[2]i32) !void {
@@ -1703,6 +1744,57 @@ test "semantic tree: hidden nodes are left out, but can label others" {
     try t.expect(
         \\{"seq":2,"nodes":[{"id":3,"role":"slider","labelled_by":[2],"num":6,"min":0,"max":10}]}
     , .{ .key = .other }, "3 range_value 5 6");
+}
+
+test "semantic tree: a spin button's number is its value too" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5,6]},
+        \\{"id":2,"role":"spinbutton","label":"Hours","num":7,"actions":["increment","decrement"]},
+        \\{"id":3,"role":"spinbutton","label":"Speed","num":0.2},
+        \\{"id":4,"role":"spinbutton","label":"Day","num":1,"value":"Monday"},
+        \\{"id":5,"role":"slider","label":"Volume","num":50},
+        \\{"id":6,"role":"spinbutton","label":"Year"}]}
+    , .{}, "structure\n2 focus_changed");
+    try t.expectValue(2, "7");
+    try t.expectValue(3, "0.2");
+    try t.expectValue(4, "Monday");
+    try t.expectValue(5, "");
+    try t.expectValue(6, "");
+    const hours = (try t.infoOf(2)).flags;
+    try testing.expect(hours.value and hours.range_value and !hours.readonly and !hours.range_readonly);
+    const speed = (try t.infoOf(3)).flags;
+    try testing.expect(speed.value and speed.range_value and speed.readonly and speed.range_readonly);
+    try testing.expect(!(try t.infoOf(5)).flags.value);
+    try testing.expect(!(try t.infoOf(6)).flags.value);
+    // Only one event for each number, and one more for a program's own words.
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"spinbutton","label":"Hours","num":8,"actions":["increment","decrement"]}]}
+    , .{ .key = .other }, "2 range_value 7 8");
+    try t.expect(
+        \\{"seq":3,"nodes":[{"id":4,"role":"spinbutton","label":"Day","num":2,"value":"Tuesday"}]}
+    , .{ .key = .other }, "4 value 'Monday' 'Tuesday'\n4 range_value 1 2");
+}
+
+test "semantic tree: numbers as text" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    for ([_]struct { f64, []const u8 }{
+        .{ 7, "7" },         .{ 0, "0" },            .{ -0.0, "0" },
+        .{ -5, "-5" },       .{ 30, "30" },          .{ 100, "100" },
+        .{ 2.5, "2.5" },     .{ 0.05, "0.05" },      .{ 0.30000000000000004, "0.3" },
+        .{ 12000, "12000" }, .{ 1e-7, "0.0000001" }, .{ 1e16, "10000000000000000" },
+    }) |case| {
+        const text = try plainNumber(tmp, case[0]);
+        try testing.expectEqualStrings(case[1], text);
+        try testing.expectApproxEqAbs(case[0], parseNumber(text).?, 1e-9);
+    }
+    try testing.expectEqual(309, (try plainNumber(tmp, std.math.floatMax(f64))).len);
+    for ([_][]const u8{ "", "7 o'clock", " 7", "inf", "nan", "0x7", "1_000", "1e999" }) |text|
+        try testing.expectEqual(null, parseNumber(text));
 }
 
 test "semantic tree: the headers of a cell" {
