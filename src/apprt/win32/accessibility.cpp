@@ -377,13 +377,13 @@ public:
     }
 
     // The callbacks hold a reference, since the pane can close before they run.
+    // These can also bring the time forward. Then the earlier one does not
+    // run, so its reference has to go.
     void schedule_check(DWORD delay_ms) {
         AddRef();
         FILETIME time = after(delay_ms);
-        SetThreadpoolTimer(timer, &time, 0, 0);
+        if (SetThreadpoolTimerEx(timer, &time, 0, 0)) Release();
     }
-    // This can also bring the time forward. Then the earlier one does not
-    // run, so its reference has to go.
     void schedule_tree(DWORD delay_ms) {
         AddRef();
         FILETIME time = after(delay_ms);

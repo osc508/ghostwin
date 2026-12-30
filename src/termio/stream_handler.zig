@@ -627,10 +627,13 @@ pub const StreamHandler = struct {
 
     fn requestModeUnknown(self: *StreamHandler, mode_raw: u16, ansi: bool) !void {
         if (!ansi and self.semantic_tree_enabled) if (terminal.osc508.Endpoint.Mode.fromInt(mode_raw)) |mode| {
-            if (self.semantic_tree.supports(mode)) return self.sendModeReport(.{
-                .tag = .{ .value = mode_raw },
-                .state = if (self.semantic_tree.getMode(mode)) .set else .reset,
-            });
+            if (self.semantic_tree.supports(mode)) {
+                self.semantic_tree.asked(mode, semanticTreeNow());
+                return self.sendModeReport(.{
+                    .tag = .{ .value = mode_raw },
+                    .state = if (self.semantic_tree.getMode(mode)) .set else .reset,
+                });
+            }
         };
         self.sendModeReport(self.terminal.modes.getReport(.{ .value = mode_raw, .ansi = ansi }));
     }

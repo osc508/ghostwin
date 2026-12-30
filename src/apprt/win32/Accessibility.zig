@@ -84,8 +84,6 @@ core: ?*CoreSurface = null,
 /// The core was told that a client wants trees.
 tree_wanted: bool = false,
 tree: SemanticTree = .init(alloc),
-/// Since when a program has said that a tree comes, and sent none.
-tree_awaited_at: ?u64 = null,
 /// The text of a node, for the request that is running.
 node_text: NodeText = .{},
 
@@ -396,26 +394,6 @@ fn updateTree(self: *Accessibility, events: *SemanticTree.Events) !?u64 {
     return try self.tree.update(arena, input, events);
 }
 
-/// Whether the text of the pane is not to be read out, because the program
-/// has a tree that stands in for it, or is about to send one. Programs draw
-/// at the same time, so without this a client would start on the text. If no
-/// tree comes, the text is only late.
-fn textIsQuiet(self: *Accessibility) bool {
-    const core = self.core orelse return false;
-    const state = core.semanticTreeState();
-    if (state != .awaited) self.tree_awaited_at = null;
-    return switch (state) {
-        .none, .supplement => false,
-        .replace => true,
-        .awaited => awaited: {
-            const now = w32.GetTickCount64();
-            const since = self.tree_awaited_at orelse now;
-            self.tree_awaited_at = since;
-            break :awaited now - since < 1000;
-        },
-    };
-}
-
 /// Note text that the user typed (see `accessibility_text.Echo`).
 pub fn typed(self: *Accessibility, utf16: []const u16) void {
     self.info_mutex.lock();
@@ -489,6 +467,8 @@ const Changes = struct {
     text: bool = false,
     caret: bool = false,
     output: ?BSTR = null,
+    /// Look again after this time, because something may be held back.
+    again_ms: ?u64 = null,
 };
 
 /// What changed since the last call. The first call only notes the screen.
@@ -496,9 +476,18 @@ fn takeChanges(self: *Accessibility) Error!Changes {
     self.mutex.lock();
     defer self.mutex.unlock();
     try self.refresh();
+    // After the refresh, so that a program which asked before it drew is not
+    // read out.
+    return self.changesOf(if (self.core) |core| core.semanticTreeText() else .told);
+}
 
+fn changesOf(self: *Accessibility, text: CoreSurface.SemanticTreeText) Error!Changes {
+    // Programs draw before they send their first tree, so without this a
+    // client would start on the text. What it misses is one change later on,
+    // if no tree comes.
+    if (text == .held and self.announced != null) return .{ .again_ms = text.held };
+    const quiet = text == .replaced;
     const screen = &self.current;
-    const quiet = self.textIsQuiet();
     const announced = if (self.announced) |*v| v else {
         self.announced = .{};
         errdefer self.announced = null;
@@ -765,6 +754,9 @@ const exports = struct {
             self.stopAnnouncing();
         } else if (self.takeChanges()) |changes| {
             defer SysFreeString(changes.output);
+            // A little later, so that the wait is over by then. A frame in the
+            // meantime brings the check forward.
+            if (changes.again_ms) |ms| ghostty_accessibility_provider_schedule_check(self.provider, @intCast(ms + 20));
             ghostty_accessibility_provider_raise(
                 self.provider,
                 @intFromBool(changes.text),
@@ -1649,6 +1641,32 @@ test "accessibility: changes and new output" {
     // And so is what appeared while no client listened.
     a.stopAnnouncing();
     pane.write("\r\nmissed");
+    try pane.expectChanges(.{});
+}
+
+test "accessibility: text waits for a program that may describe it" {
+    var pane: TestPane = undefined;
+    try pane.init(20, 4);
+    defer pane.deinit();
+    const a = pane.accessibility;
+    a.focused.store(true, .release);
+    pane.write("$ app");
+    try pane.expectChanges(.{});
+
+    // Without a tree, what was held back is one change.
+    pane.write("\r\none");
+    try a.refresh();
+    try testing.expectEqual(Changes{ .again_ms = 400 }, try a.changesOf(.{ .held = 400 }));
+    pane.write("\r\ntwo");
+    try a.refresh();
+    try testing.expectEqual(Changes{ .again_ms = 300 }, try a.changesOf(.{ .held = 300 }));
+    try pane.expectChanges(.{ .text = true, .caret = true, .output = "one\ntwo\n" });
+
+    // With one, it is not news, even after the program ends.
+    pane.write("\r\nthree");
+    try a.refresh();
+    try testing.expectEqual(Changes{ .again_ms = 200 }, try a.changesOf(.{ .held = 200 }));
+    try testing.expectEqual(Changes{}, try a.changesOf(.replaced));
     try pane.expectChanges(.{});
 }
 

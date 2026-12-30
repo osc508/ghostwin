@@ -41,6 +41,15 @@ context: Context = .{},
 /// The tree generation last seen by `takeChanged`.
 seen_generation: u64 = 0,
 
+/// Until when the screen's text shouldn't be reported, because a program
+/// that is starting may be about to describe it.
+text_held_until: u64 = 0,
+
+/// How long to wait for a program that asked about the mode to set it, and
+/// then for its first tree.
+const hold_asked_ms = 500;
+const hold_started_ms = 1000;
+
 pub fn init(gpa: Allocator, flags: sessionpkg.Flags) Endpoint {
     return .{ .session = .init(gpa, flags), .inband = .init(gpa) };
 }
@@ -77,6 +86,7 @@ pub fn setMode(
             if (!enabled) return;
             self.context = context;
             try self.session.enable(key, now);
+            self.text_held_until = now + hold_started_ms;
         },
         .numeric_actions => {
             var accepts = self.session.accepts;
@@ -99,8 +109,23 @@ pub fn getMode(self: *const Endpoint, mode: Mode) bool {
     };
 }
 
+/// A program asked whether a mode is set. Only one that can describe itself
+/// does, and many draw their interface before they read the answer.
+pub fn asked(self: *Endpoint, mode: Mode, now: u64) void {
+    if (mode != .session or self.session.enabled) return;
+    self.text_held_until = now + hold_asked_ms;
+}
+
+/// How long the screen's text should still wait for a first tree, in
+/// milliseconds.
+pub fn textHold(self: *const Endpoint, now: u64) u64 {
+    if (self.session.tree != null) return 0;
+    return self.text_held_until -| now;
+}
+
 /// End the session because the program is gone or the terminal was reset.
 pub fn end(self: *Endpoint) void {
+    self.text_held_until = 0;
     self.session.end();
     self.inband.reset();
 }
@@ -137,6 +162,7 @@ pub fn takeReplies(self: *Endpoint, alloc: Allocator) Allocator.Error!?[]u8 {
 /// Whether there's a new tree since the last call, or announcements that
 /// haven't been taken.
 pub fn takeChanged(self: *Endpoint) bool {
+    if (self.session.tree != null) self.text_held_until = 0;
     const changed = self.session.generation != self.seen_generation;
     self.seen_generation = self.session.generation;
     return changed or self.session.announcements.items.len > 0;
@@ -165,6 +191,32 @@ fn testStarted(context: Context) !Endpoint {
     try testing.expectEqualStrings("\x1b[?508;1;1;4;1024;10000;0;12345;54321;33333y\x1b[?508;2y", replies);
     try testing.expect(try e.takeReplies(testing.allocator) == null);
     return e;
+}
+
+test "text waits for a program that may describe it" {
+    var e: Endpoint = .init(testing.allocator, .{});
+    defer e.deinit();
+    try testing.expectEqual(0, e.textHold(0));
+
+    // It asked, but never started.
+    e.asked(.session, 100);
+    try testing.expectEqual(500, e.textHold(100));
+    try testing.expectEqual(0, e.textHold(600));
+
+    // It started, and the first tree ends the wait for good.
+    e.asked(.session, 1000);
+    try e.setMode(.session, true, .{}, .for_tests, 1400);
+    try testing.expectEqual(1000, e.textHold(1400));
+    try e.inband.sequence(&e.session, test_update, 1500);
+    try testing.expect(e.takeChanged());
+    try testing.expectEqual(0, e.textHold(1500));
+    e.asked(.session, 1500);
+    try testing.expectEqual(0, e.textHold(1500));
+
+    // A program that stops has nothing more to wait for.
+    try e.setMode(.session, true, .{}, .for_tests, 2000);
+    try e.setMode(.session, false, .{}, .for_tests, 2100);
+    try testing.expectEqual(0, e.textHold(2100));
 }
 
 test "action modes aren't there unless the terminal can use them" {
