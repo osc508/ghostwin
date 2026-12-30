@@ -56,10 +56,11 @@ struct NodeInfo {
         range_value = 1 << 19,
         readonly = 1 << 20,
         range_readonly = 1 << 21,
-        toggle_switch = 1 << 22,
     };
+    enum Word : INT32 { none, toggle_switch, region, alert, log, timer, note, figure, code };
     INT32 control_type;
     UINT32 flags;
+    INT32 word;
     INT32 pos, size, level, live, toggle_state, expand_state;
     double num, min, max, step;
     bool is(Flag flag) const { return flags & flag; }
@@ -723,11 +724,21 @@ public:
         switch (id) {
         case UIA_ControlTypePropertyId: set_int(result, info.control_type); break;
         // A switch is a button that can be toggled, with the words that Windows
-        // uses for its own switches. Everything else keeps the words of UI
-        // Automation, and so does a switch where those aren't in English.
-        case UIA_LocalizedControlTypePropertyId:
-            if (info.is(NodeInfo::toggle_switch) && PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH)
-                return set_string(result, SysAllocString(L"toggle switch"));
+        // uses for its own switches. The others are groups or text, with the words
+        // that browsers use. Everything else keeps the words of UI Automation, and
+        // so do these where those aren't in English.
+        case UIA_LocalizedControlTypePropertyId: {
+            static const wchar_t *const words[] = {nullptr, L"toggle switch", L"region", L"alert", L"log", L"timer", L"note", L"figure", L"code"};
+            static_assert(ARRAYSIZE(words) == NodeInfo::code + 1);
+            if (info.word != NodeInfo::none && PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH)
+                return set_string(result, SysAllocString(words[info.word]));
+            break;
+        }
+        // A region is a place to jump to. A custom landmark needs a word, and
+        // Windows has none for it in any language.
+        case UIA_LandmarkTypePropertyId: if (info.word == NodeInfo::region) set_int(result, UIA_CustomLandmarkTypeId); break;
+        case UIA_LocalizedLandmarkTypePropertyId:
+            if (info.word == NodeInfo::region) return set_string(result, SysAllocString(L"region"));
             break;
         case UIA_IsControlElementPropertyId:
         case UIA_IsContentElementPropertyId: set_bool(result, info.is(NodeInfo::control)); break;

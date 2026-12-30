@@ -33,6 +33,29 @@ function Assert-True($condition, $description) {
 function Send-Text([string]$text) {
     foreach ($char in $text.ToCharArray()) { [OwnedTestWindows]::Post($pane, 0x102, [int]$char, 1) }
 }
+# The managed client knows nothing about landmarks. The first methods of each interface are only there for their place.
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("352ffba8-0973-437c-a61f-f64cafd81df9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IUiaCondition { }
+[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IUiaElement {
+    void _1(); void _2();
+    IUiaElement FindFirst(int scope, IUiaCondition condition);
+    void _4(); void _5(); void _6(); void _7();
+    [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int id);
+}
+[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IUia {
+    void _1(); void _2(); void _3();
+    IUiaElement ElementFromHandle(IntPtr window);
+    void _5(); void _6(); void _7(); void _8(); void _9(); void _10(); void _11(); void _12(); void _13(); void _14(); void _15(); void _16(); void _17(); void _18(); void _19(); void _20();
+    IUiaCondition CreatePropertyCondition(int id, [MarshalAs(UnmanagedType.Struct)] object value);
+}
+public static class Uia {
+    static readonly IUia client = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
+    public static object Property(IntPtr window, int id, int property) {
+        return client.ElementFromHandle(window).FindFirst(4, client.CreatePropertyCondition(30011, "osc508-" + id)).GetCurrentPropertyValue(property);
+    }
+}
+"@
 $automation = [System.Windows.Automation.AutomationElement]
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 function Element-Of([int]$id) {
@@ -84,7 +107,7 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
@@ -96,6 +119,10 @@ function Tree {
         @{ id = 80; role = 'paragraph'; children = 81, 82, 83 },
         @{ id = 81; role = 'text'; label = 'You can' }, @{ id = 82; role = 'link'; label = 'work offline'; actions = @('click') }, @{ id = 83; role = 'text'; label = 'in between.' },
         @{ id = 84; role = 'paragraph'; label = 'Both versions stay.'; children = @(85) }, @{ id = 85; role = 'link'; label = 'both versions'; actions = @('click') },
+        @{ id = 90; role = 'region'; label = 'Builds'; children = @(91) }, @{ id = 91; role = 'button'; label = 'Retry'; actions = @('click') },
+        @{ id = 92; role = 'region'; children = @(93) }, @{ id = 93; role = 'button'; label = 'Loose'; actions = @('click') },
+        @{ id = 94; role = 'alert'; value = 'Disk almost full' }, @{ id = 95; role = 'log'; label = 'Output'; value = 'one' }, @{ id = 96; role = 'timer'; value = '1:00' },
+        @{ id = 97; role = 'note'; label = 'Tip' }, @{ id = 98; role = 'figure'; label = 'Chart' }, @{ id = 99; role = 'code'; value = 'make test' },
         @{ id = 60; role = 'radio'; label = 'Light'; checked = ($script:theme -eq 60); actions = @('click') },
         @{ id = 61; role = 'radio'; label = 'Dark'; checked = ($script:theme -eq 61); actions = @('click') },
         @{ id = 20; role = 'grid'; label = 'People'; rows = 9; children = 30, 40, 50 },
@@ -157,7 +184,7 @@ try {
     Assert-Equal $root.Current.Name 'Picker' 'the tree is under the pane'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
-    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme, ControlType.Text You can, ControlType.Hyperlink work offline, ControlType.Text in between., ControlType.Text Both versions stay.' 'its elements are in order'
+    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme, ControlType.Text You can, ControlType.Hyperlink work offline, ControlType.Text in between., ControlType.Text Both versions stay., ControlType.Group Builds, ControlType.Button Loose, ControlType.Group Disk almost full, ControlType.Group Output, ControlType.Group , ControlType.Group Tip, ControlType.Group Chart, ControlType.Text make test' 'its elements are in order'
     Assert-True ($walker.GetParent((Element-Of 12)) -eq (Element-Of 3)) 'an option is in its list'
     Assert-True (-not (Has-Pattern ($automation::FromHandle($pane)) 'Text')) 'the text of the screen is out of the way'
 
@@ -256,6 +283,21 @@ try {
     Assert-Equal $paragraph.Current.ControlType.ProgrammaticName 'ControlType.Group' 'a paragraph that only holds others is a group'
     Assert-True (-not $paragraph.Current.IsControlElement -and -not $paragraph.Current.IsContentElement) 'and is left out'
     Assert-Equal $walker.GetParent((Element-Of 85)).Current.Name 'Both versions stay.' 'one with a label is not'
+
+    # Roles that UI Automation has no control type for. Only a word says what they are, and only in English.
+    $english = (Get-UICulture).TwoLetterISOLanguageName -eq 'en'
+    $group = (Element-Of 1).Current.LocalizedControlType; $plain = (Element-Of 81).Current.LocalizedControlType
+    # The word, how live it is, and which landmark: 80000 is one with a word of its own.
+    function Kind-Of([int]$id) { "$((Element-Of $id).Current.LocalizedControlType), $([Uia]::Property($pane, $id, 30135)), $([Uia]::Property($pane, $id, 30157)) $([Uia]::Property($pane, $id, 30158))" }
+    foreach ($case in @(90, 'region', 0, '80000 region'), @(94, 'alert', 2, '0 '), @(95, 'log', 1, '0 '), @(96, 'timer', 0, '0 '), @(97, 'note', 0, '0 '), @(98, 'figure', 0, '0 '), @(99, 'code', 0, '0 ')) {
+        $id, $word, $live, $landmark = $case
+        if (-not $english) { $word = if ($id -eq 99) { $plain } else { $group } }
+        Assert-Equal (Kind-Of $id) "$word, $live, $landmark" "element $id says that it is $($case[1])"
+    }
+    Assert-Equal (Element-Left-Out 92).Current.LocalizedControlType $group 'a region without a name is only a group'
+    Assert-True (-not (Element-Left-Out 92).Current.IsControlElement) 'and is left out'
+    Assert-Equal (Pattern-Of (Element-Of 96) 'Value').Current.Value '1:00' 'a timer without a name has its time'
+    Assert-True (-not (Has-Pattern (Element-Of 99) 'Value')) 'code is not said twice'
 
     # Places. Rows are one cell apart, and a point finds what is there.
     $a = $alpha.Current.BoundingRectangle; $b = (Element-Of 11).Current.BoundingRectangle

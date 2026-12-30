@@ -752,9 +752,32 @@ pub fn nodeOf(self: *const SemanticTree, ref: Ref) error{Closed}!*const Node {
 
 /// What a client can ask about an element, other than text. The layout
 /// matches accessibility.cpp.
+/// What says which kind it is, for the roles that UI Automation has no control
+/// type for. accessibility.cpp has the words.
+pub const Word = enum(i32) {
+    none,
+    toggle_switch,
+    region,
+    alert,
+    log,
+    timer,
+    note,
+    figure,
+    code,
+
+    fn of(role: []const u8, named: bool) Word {
+        if (eql(role, "switch")) return .toggle_switch;
+        // Without a name it is only a group, and no place to jump to.
+        if (eql(role, "region")) return if (named) .region else .none;
+        if (!isAny(role, &.{ "alert", "log", "timer", "note", "figure", "code" })) return .none;
+        return std.meta.stringToEnum(Word, role).?;
+    }
+};
+
 pub const Info = extern struct {
     control_type: ControlType,
     flags: Flags,
+    word: Word = .none,
     pos: i32 = 0,
     size: i32 = 0,
     level: i32 = 0,
@@ -792,9 +815,7 @@ pub const Info = extern struct {
         readonly: bool = true,
         /// The user cannot change its number.
         range_readonly: bool = true,
-        /// UI Automation has no control type for one, so it is a button.
-        toggle_switch: bool = false,
-        _: u9 = 0,
+        _: u10 = 0,
     };
 };
 
@@ -823,7 +844,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .dialog = eql(role, "dialog") or eql(role, "alertdialog"),
             .heading = eql(role, "heading"),
             // So does a row.
-            .control = (entry.type != .group and !eql(role, "row")) or named,
+            .control = (entry.type != .group and !eql(role, "row")) or named or isGroupWithValue(node),
             // A radio button is selected instead.
             .invoke = toggle == null and can(node, accepts, "click") and !(eql(role, "radio") and selected != null),
             .toggle = toggle != null,
@@ -839,17 +860,21 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             // range value. Chromium gives it both too.
             // A value that is the name already would be said twice.
             .value = text_field or isSpinButton(node) or
-                (!hasText(node) and node.value != null and (node.label != null or node.labelled_by.len > 0)),
+                (!hasText(node) and node.value != null and
+                    (node.label != null or node.labelled_by.len > 0 or isGroupWithValue(node))),
             .text = hasText(node),
             .range_value = node.num != null,
             .readonly = if (isSpinButton(node)) range_readonly else node.readonly or !text_field,
             .range_readonly = range_readonly,
-            .toggle_switch = eql(role, "switch"),
         },
+        .word = .of(role, named),
         .pos = count(node.pos),
         .size = count(node.size),
         .level = count(node.level),
-        .live = @backingInt(livenessOf(node)),
+        // A log is marked polite, as in browsers, but that is only a mark. What
+        // is announced depends on `livenessOf`, which is off for it, because
+        // announcing a log would say all of it again for each new line.
+        .live = @backingInt(if (eql(role, "log")) node.live orelse .polite else livenessOf(node)),
         .toggle_state = toggle orelse 0,
         .expand_state = expandState(node),
         .num = node.num orelse 0,
@@ -1205,6 +1230,12 @@ fn isEmpty(text: ?[]const u8) bool {
     return if (text) |t| t.len == 0 else true;
 }
 
+/// Whether its value is something to read even without a name, such as the
+/// time of a timer. Otherwise it would be left out like an empty group.
+fn isGroupWithValue(node: *const Node) bool {
+    return !isEmpty(node.value) and isAny(node.role, &.{ "log", "timer", "note", "figure" });
+}
+
 pub fn isSpinButton(node: *const Node) bool {
     return eql(node.role, "spinbutton") and node.num != null;
 }
@@ -1280,7 +1311,8 @@ fn nameOf(tmp: Allocator, view: *const View, node: *const Node) Allocator.Error!
     const names = try textOfAll(tmp, view, node.labelled_by);
     if (names.len > 0) return names;
     if (livenessOf(node) != .off or
-        isAny(node.role, &.{ "text", "option", "listitem", "paragraph", "heading", "cell", "gridcell" }))
+        isAny(node.role, &.{ "text", "option", "listitem", "paragraph", "heading", "cell", "gridcell" }) or
+        (eql(node.role, "code") and !hasText(node)))
         return node.value orelse "";
     return "";
 }
@@ -1635,10 +1667,93 @@ test "semantic tree: a switch is a button that says that it is a switch" {
     for ([_]u32{ 2, 3, 4 }, [_]bool{ true, true, false }, [_]i32{ 1, 0, 1 }) |id, is_switch, state| {
         const found = try t.infoOf(id);
         try testing.expectEqual(ControlType.button, found.control_type);
-        try testing.expectEqual(is_switch, found.flags.toggle_switch);
+        try testing.expectEqual(if (is_switch) Word.toggle_switch else .none, found.word);
         try testing.expect(found.flags.toggle);
         try testing.expectEqual(state, found.toggle_state);
     }
+}
+
+test "semantic tree: roles without a control type have a word" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5,6,7,8,9,10,11,12,13,14]},
+        \\{"id":2,"role":"button","label":"Stop"},
+        \\{"id":3,"role":"region","label":"Builds"},
+        \\{"id":4,"role":"region"},
+        \\{"id":5,"role":"region","labelled_by":[2]},
+        \\{"id":6,"role":"log","label":"Output","value":"one"},
+        \\{"id":7,"role":"timer","value":"1:00"},
+        \\{"id":8,"role":"note","label":"Tip"},
+        \\{"id":9,"role":"figure"},
+        \\{"id":10,"role":"code","value":"make"},
+        \\{"id":11,"role":"code","value":"make","sel":{"anchor":0,"focus":0}},
+        \\{"id":12,"role":"log","live":"off","value":"one"},
+        \\{"id":13,"role":"group","label":"Panel","value":"x"},
+        \\{"id":14,"role":"group","value":"x"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    const Case = struct { u32, Word, ControlType, bool, osc508.Live, []const u8 };
+    for ([_]Case{
+        .{ 3, .region, .group, true, .off, "Builds" },
+        .{ 4, .none, .group, false, .off, "" },
+        .{ 5, .region, .group, true, .off, "Stop" },
+        .{ 6, .log, .group, true, .polite, "Output" },
+        // The time is there to read.
+        .{ 7, .timer, .group, true, .off, "" },
+        .{ 8, .note, .group, true, .off, "Tip" },
+        .{ 9, .figure, .group, false, .off, "" },
+        .{ 10, .code, .text, true, .off, "make" },
+        // Its text can be moved through, so it isn't also the name.
+        .{ 11, .code, .text, true, .off, "" },
+        .{ 12, .log, .group, true, .off, "" },
+        .{ 13, .none, .group, true, .off, "Panel" },
+        .{ 14, .none, .group, false, .off, "" },
+    }) |case| {
+        const id, const word, const control_type, const control, const live, const label = case;
+        const found = try t.infoOf(id);
+        try testing.expectEqual(word, found.word);
+        try testing.expectEqual(control_type, found.control_type);
+        try testing.expectEqual(control, found.flags.control);
+        try testing.expectEqual(@backingInt(live), found.live);
+        try t.expectName(id, label);
+    }
+    try testing.expect((try t.infoOf(7)).flags.value and (try t.infoOf(12)).flags.value);
+    try testing.expect(!(try t.infoOf(10)).flags.value and !(try t.infoOf(11)).flags.value);
+    try t.expectValue(7, "1:00");
+}
+
+test "semantic tree: a timer and a log are quiet, and an alert is not" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5]},
+        \\{"id":2,"role":"button","label":"Stop"},
+        \\{"id":3,"role":"timer","value":"1:00"},
+        \\{"id":4,"role":"log","value":"one"},
+        \\{"id":5,"role":"alert"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    const quiet = [_][]const u8{
+        \\{"seq":2,"nodes":[{"id":3,"role":"timer","value":"0:59"}]}
+        ,
+        \\{"seq":3,"nodes":[{"id":4,"role":"log","value":"one\ntwo"}]}
+        ,
+    };
+    const expected = [_][]const u8{ "3 value '1:00' '0:59'", "4 value 'one' 'one\ntwo'" };
+    for (quiet, expected) |json, events| try t.expect(json, .{}, events);
+    try t.expect(
+        \\{"seq":4,"nodes":[{"id":5,"role":"alert","value":"Disk full"}]}
+    , .{},
+        \\5 name '' 'Disk full'
+        \\2 important_all 'Disk full'
+    );
 }
 
 test "semantic tree: a radio button is selected, not toggled" {
