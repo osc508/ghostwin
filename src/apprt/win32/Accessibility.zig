@@ -1285,7 +1285,7 @@ const exports = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             const node = self.tree.nodeOf(ref) catch |err| return hresult(err);
-            break :number SemanticTree.isSpinButton(node);
+            break :number SemanticTree.isNumberInField(node);
         };
         if (number) return setNumber(self, ref, SemanticTree.parseNumber(value) orelse return E_INVALIDARG);
         return self.act(ref, .{ .set_value = value });

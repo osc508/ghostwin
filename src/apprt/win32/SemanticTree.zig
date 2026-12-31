@@ -986,15 +986,15 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .multiselectable = node.multiselectable,
             .expandable = node.expanded != null,
             .scroll_item = can(node, accepts, "scroll_into_view"),
-            // JAWS does not say the number of a spin button that only has a
+            // JAWS does not say the number of these fields when they only have a
             // range value. Chromium gives it both too.
             // A value that is the name already would be said twice.
-            .value = text_field or isSpinButton(node) or
+            .value = text_field or isNumberInField(node) or
                 (!hasText(node) and node.value != null and
                     (node.label != null or node.labelled_by.len > 0 or isGroupWithValue(node))),
             .text = hasText(node),
             .range_value = node.num != null,
-            .readonly = if (isSpinButton(node)) range_readonly else node.readonly or !text_field,
+            .readonly = if (isNumberInField(node)) range_readonly else node.readonly or !text_field,
             .range_readonly = range_readonly,
             .dismissable = can(node, accepts, "dismiss"),
             .scroll_up = can(node, accepts, "scroll_up"),
@@ -1024,7 +1024,7 @@ pub fn valueOf(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Close
     const node = try self.nodeOf(ref);
     if (ref.action != 0) return "";
     if (node.value) |value| return value;
-    return if (isSpinButton(node)) plainNumber(tmp, node.num.?) else "";
+    return if (isNumberInField(node)) plainNumber(tmp, node.num.?) else "";
 }
 
 /// 7 rather than 7.0 and 0.3 rather than 0.30000000000000004, in any language:
@@ -1400,8 +1400,10 @@ fn isGroupWithValue(node: *const Node) bool {
     return !isEmpty(node.value) and isAny(node.role, &.{ "log", "timer", "note", "figure" });
 }
 
-pub fn isSpinButton(node: *const Node) bool {
-    return eql(node.role, "spinbutton") and node.num != null;
+/// Whether its number is its value in text too. JAWS does not say the number of
+/// these otherwise. It does for a slider or a progress bar.
+pub fn isNumberInField(node: *const Node) bool {
+    return isAny(node.role, &.{ "spinbutton", "separator", "scrollbar" }) and node.num != null;
 }
 
 fn isTable(node: *const Node) bool {
@@ -2298,6 +2300,27 @@ test "semantic tree: a spin button's number is its value too" {
     try t.expect(
         \\{"seq":3,"nodes":[{"id":4,"role":"spinbutton","label":"Day","num":2,"value":"Tuesday"}]}
     , .{ .key = .other }, "4 value 'Monday' 'Tuesday'\n4 range_value 1 2");
+}
+
+test "semantic tree: the number of a splitter or scroll bar is its value too" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4]},
+        \\{"id":2,"role":"separator","label":"Files","num":40,"min":20,"max":80,"actions":["increment","decrement"]},
+        \\{"id":3,"role":"scrollbar","label":"Rules","num":0,"max":7},
+        \\{"id":4,"role":"separator"}]}
+    , .{}, "structure\n2 focus_changed");
+    try t.expectValue(2, "40");
+    try t.expectValue(3, "0");
+    const splitter = (try t.infoOf(2)).flags;
+    try testing.expect(splitter.value and splitter.range_value and !splitter.readonly);
+    try testing.expect((try t.infoOf(3)).flags.value and (try t.infoOf(3)).flags.readonly);
+    try testing.expect(!(try t.infoOf(4)).flags.value and !(try t.infoOf(4)).flags.range_value);
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"separator","label":"Files","num":50,"min":20,"max":80,"actions":["increment","decrement"]}]}
+    , .{ .key = .other }, "2 range_value 40 50");
 }
 
 test "semantic tree: custom actions are buttons" {
