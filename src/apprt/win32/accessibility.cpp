@@ -57,10 +57,15 @@ struct NodeInfo {
         readonly = 1 << 20,
         range_readonly = 1 << 21,
     };
-    enum Word : INT32 { none, toggle_switch, region, alert, log, timer, note, figure, code };
+    enum Word : INT32 {
+        none, toggle_switch, region, alert, log, timer, note, figure, code,
+        menu_button, listbox_button, tree_button, grid_button, dialog_button,
+    };
+    enum Popup : INT32 { no_popup, menu, listbox, tree, grid, dialog_popup };
     INT32 control_type;
     UINT32 flags;
     INT32 word;
+    INT32 popup;
     INT32 pos, size, level, live, toggle_state, expand_state;
     double num, min, max, step;
     bool is(Flag flag) const { return flags & flag; }
@@ -725,13 +730,23 @@ public:
         case UIA_ControlTypePropertyId: set_int(result, info.control_type); break;
         // A switch is a button that can be toggled, with the words that Windows
         // uses for its own switches. The others are groups or text, with the words
-        // that browsers use. Everything else keeps the words of UI Automation, and
-        // so do these where those aren't in English.
+        // that browsers use, and a button that opens something says so. Everything
+        // else keeps the words of UI Automation, and so do these where those aren't
+        // in English.
         case UIA_LocalizedControlTypePropertyId: {
-            static const wchar_t *const words[] = {nullptr, L"toggle switch", L"region", L"alert", L"log", L"timer", L"note", L"figure", L"code"};
-            static_assert(ARRAYSIZE(words) == NodeInfo::code + 1);
+            static const wchar_t *const words[] = {nullptr, L"toggle switch", L"region", L"alert", L"log", L"timer", L"note", L"figure", L"code",
+                L"menu button", L"button, opens list", L"button, opens tree", L"button, opens grid", L"button, opens dialog"};
+            static_assert(ARRAYSIZE(words) == NodeInfo::dialog_button + 1);
             if (info.word != NodeInfo::none && PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH)
                 return set_string(result, SysAllocString(words[info.word]));
+            break;
+        }
+        // UI Automation has no property for what an element opens, so browsers say
+        // it here.
+        case UIA_AriaPropertiesPropertyId: {
+            static const wchar_t *const popups[] = {nullptr, L"haspopup=menu", L"haspopup=listbox", L"haspopup=tree", L"haspopup=grid", L"haspopup=dialog"};
+            static_assert(ARRAYSIZE(popups) == NodeInfo::dialog_popup + 1);
+            if (info.popup != NodeInfo::no_popup) return set_string(result, SysAllocString(popups[info.popup]));
             break;
         }
         // A region is a place to jump to. A custom landmark needs a word, and

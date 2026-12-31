@@ -640,14 +640,14 @@ fn updateLive(
         if (liveness == .off) continue;
         const old = self.live.get(node.id);
         var said = old orelse Said{ .id = node.id };
-        const text = try textOf(events.arena.allocator(), view, node.id);
+        const text = try liveTextOf(events.arena.allocator(), view, node.id);
         const hash = Said.hashOf(text);
 
         // A screen reader says by itself what changes about the focus, other
         // than text it can edit. And what is there when a program appears is
-        // not news, unless it is an alert.
+        // not news.
         const heard = node.id == self.focus.id and !hasText(node);
-        if (heard or text.len == 0 or (old == null and first and liveness != .assertive)) {
+        if (heard or text.len == 0 or (old == null and first)) {
             said.hash = hash;
         } else if (said.hash != hash) {
             if (liveness != .assertive and input.now < self.quiet_until) {
@@ -813,7 +813,8 @@ pub fn nodeOf(self: *const SemanticTree, ref: Ref) error{Closed}!*const Node {
 /// What a client can ask about an element, other than text. The layout
 /// matches accessibility.cpp.
 /// What says which kind it is, for the roles that UI Automation has no control
-/// type for. accessibility.cpp has the words.
+/// type for, and for buttons that open something. accessibility.cpp has the
+/// words.
 pub const Word = enum(i32) {
     none,
     toggle_switch,
@@ -824,8 +825,21 @@ pub const Word = enum(i32) {
     note,
     figure,
     code,
+    menu_button,
+    listbox_button,
+    tree_button,
+    grid_button,
+    dialog_button,
 
-    fn of(role: []const u8, named: bool) Word {
+    fn of(node: *const Node, named: bool) Word {
+        const role = node.role;
+        if (eql(role, "button")) return switch (node.has_popup orelse return .none) {
+            .menu => .menu_button,
+            .listbox => .listbox_button,
+            .tree => .tree_button,
+            .grid => .grid_button,
+            .dialog => .dialog_button,
+        };
         if (eql(role, "switch")) return .toggle_switch;
         // Without a name it is only a group, and no place to jump to.
         if (eql(role, "region")) return if (named) .region else .none;
@@ -834,10 +848,27 @@ pub const Word = enum(i32) {
     }
 };
 
+/// What it opens, whatever its role is.
+pub const Popup = enum(i32) {
+    none,
+    menu,
+    listbox,
+    tree,
+    grid,
+    dialog,
+
+    fn of(node: *const Node) Popup {
+        return switch (node.has_popup orelse return .none) {
+            inline else => |tag| @field(Popup, @tagName(tag)),
+        };
+    }
+};
+
 pub const Info = extern struct {
     control_type: ControlType,
     flags: Flags,
     word: Word = .none,
+    popup: Popup = .none,
     pos: i32 = 0,
     size: i32 = 0,
     level: i32 = 0,
@@ -927,7 +958,8 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .readonly = if (isSpinButton(node)) range_readonly else node.readonly or !text_field,
             .range_readonly = range_readonly,
         },
-        .word = .of(role, named),
+        .word = .of(node, named),
+        .popup = .of(node),
         .pos = count(node.pos),
         .size = count(node.size),
         .level = count(node.level),
@@ -1402,12 +1434,22 @@ fn textOfAll(tmp: Allocator, view: *const View, ids: []const u32) Allocator.Erro
 
 /// What a node and everything shown below it says.
 fn textOf(tmp: Allocator, view: *const View, id: u32) Allocator.Error![]const u8 {
+    return textBelow(tmp, view, id, false);
+}
+
+/// The same without the live regions inside it, which speak for themselves.
+fn liveTextOf(tmp: Allocator, view: *const View, id: u32) Allocator.Error![]const u8 {
+    return textBelow(tmp, view, id, true);
+}
+
+fn textBelow(tmp: Allocator, view: *const View, id: u32, skip_live: bool) Allocator.Error![]const u8 {
     var all: std.ArrayList(u8) = .empty;
     var todo: std.ArrayList(u32) = .empty;
     try todo.append(tmp, id);
     while (todo.pop()) |next| {
         if (!view.shown(next)) continue;
         const node = view.get(next).?;
+        if (skip_live and next != id and livenessOf(node) != .off) continue;
         try appendPart(tmp, &all, node.label orelse "", ", ");
         try appendPart(tmp, &all, node.value orelse "", ", ");
         try appendReversed(tmp, &todo, node.children);
@@ -1731,6 +1773,104 @@ test "semantic tree: a switch is a button that says that it is a switch" {
         try testing.expect(found.flags.toggle);
         try testing.expectEqual(state, found.toggle_state);
     }
+}
+
+test "semantic tree: what an element opens" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5]},
+        \\{"id":2,"role":"button","label":"Sort","expanded":false,"has_popup":"menu"},
+        \\{"id":3,"role":"button","label":"Rename","has_popup":"dialog"},
+        \\{"id":4,"role":"menuitem","label":"Recent","has_popup":"menu"},
+        \\{"id":5,"role":"button","label":"Save"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    const Case = struct { u32, ControlType, Word, Popup, bool };
+    for ([_]Case{
+        .{ 2, .button, .menu_button, .menu, true },
+        .{ 3, .button, .dialog_button, .dialog, false },
+        // Only a button has other words for what it is.
+        .{ 4, .menu_item, .none, .menu, false },
+        .{ 5, .button, .none, .none, false },
+    }) |case| {
+        const id, const control_type, const word, const popup, const expandable = case;
+        const found = try t.infoOf(id);
+        try testing.expectEqual(control_type, found.control_type);
+        try testing.expectEqual(word, found.word);
+        try testing.expectEqual(popup, found.popup);
+        try testing.expectEqual(expandable, found.flags.expandable);
+    }
+}
+
+test "semantic tree: what a program starts with is not announced" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4]},
+        \\{"id":2,"role":"button","label":"Retry"},
+        \\{"id":3,"role":"alert","label":"Offline"},
+        \\{"id":4,"role":"status","label":"12 results"}]}
+    , .{}, "structure\n2 focus_changed");
+    try testing.expectEqual(null, t.wait);
+    try t.expect("", .{ .after = 1000 }, "");
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":3,"role":"alert","label":"Online"}]}
+    , .{ .after = 1000 },
+        \\3 name 'Offline' 'Online'
+        \\2 important_all 'Online'
+    );
+}
+
+test "semantic tree: an alert waits for the focus too" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4]},
+        \\{"id":2,"role":"button","label":"Birch"},
+        \\{"id":3,"role":"button","label":"Cedar"},
+        \\{"id":4,"role":"alert","label":"Ready"}]}
+    , .{}, "structure\n2 focus_changed");
+    try t.expect(
+        \\{"seq":2,"focus":3,"nodes":[{"id":4,"role":"alert","label":"Deleted birch"}]}
+    , .{ .after = 1000 },
+        \\3 focus_changed
+        \\4 name 'Ready' 'Deleted birch'
+    );
+    try testing.expectEqual(150, t.wait);
+    try t.expect("", .{ .after = 150 }, "3 important_all 'Deleted birch'");
+}
+
+test "semantic tree: a change inside two live regions is announced once" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3]},
+        \\{"id":2,"role":"button","label":"Cancel"},
+        \\{"id":3,"role":"log","live":"polite","children":[4,5]},
+        \\{"id":4,"role":"text","label":"Started"},
+        \\{"id":5,"role":"text","live":"assertive","label":"Upload 40%"}]}
+    , .{}, "structure\n2 focus_changed");
+    // For the innermost one, and with how urgent that is.
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":5,"role":"text","live":"assertive","label":"Upload 50%"}]}
+    , .{ .after = 1000 },
+        \\5 name 'Upload 40%' 'Upload 50%'
+        \\2 important_all 'Upload 50%'
+    );
+    // Other text belongs to the outer one.
+    try t.expect(
+        \\{"seq":3,"nodes":[{"id":4,"role":"text","label":"Nearly done"}]}
+    , .{ .after = 1000 },
+        \\4 name 'Started' 'Nearly done'
+        \\2 all 'Nearly done'
+    );
 }
 
 test "semantic tree: roles without a control type have a word" {
