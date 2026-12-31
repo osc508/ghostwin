@@ -127,6 +127,7 @@ pub const Property = enum(i32) {
     expand_state = 30070,
     is_selected = 30079,
     toggle_state = 30086,
+    is_data_valid = 30103,
 };
 pub const EventId = enum(i32) {
     focus_changed = 20005,
@@ -498,9 +499,16 @@ fn addChanges(
 ) Allocator.Error!void {
     const tmp = events.arena.allocator();
     // The description can be the text of another node, so it can change when
-    // this one does not.
+    // this one does not. It is not the full description as well, because JAWS
+    // reads the whole field again whenever that changes.
     try addString(events, ref, .help_text, try helpText(tmp, before, was), try helpText(tmp, now, is));
-    try addInteger(events, ref, .is_enabled, @intFromBool(!was.disabled), @intFromBool(!is.disabled));
+    const enabled = @intFromBool(!is.disabled);
+    try addInteger(events, ref, .is_enabled, @intFromBool(!was.disabled), enabled);
+    try addInteger(events, ref, .is_data_valid, @intFromBool(!was.invalid), @intFromBool(!is.invalid));
+    // NVDA does not listen for that. It reads all of the states again when it
+    // is told about this one.
+    if (was.invalid != is.invalid and was.disabled == is.disabled)
+        try events.add(.{ .integer = .{ .ref = ref, .property = .is_enabled, .old = enabled, .new = enabled } });
     // Not for a spin button's number, because Narrator would say it twice, for
     // this and for the range value.
     if (was.value != null and is.value != null)
@@ -1864,6 +1872,36 @@ test "semantic tree: a timer and a log are quiet, and an alert is not" {
     );
     try t.expectName(5, "");
     try t.expectName(groupTextId(5), "Disk full");
+}
+
+test "semantic tree: a field that becomes invalid says so" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2]},
+        \\{"id":2,"role":"textbox","label":"Name","value":"x"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    try testing.expect(!(try t.infoOf(2)).flags.invalid);
+    // The second one has not changed, but makes NVDA look at the first.
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"textbox","label":"Name","value":"x","invalid":true,"description":"Too short"}]}
+    , .{ .key = .other },
+        \\2 help_text '' 'Too short'
+        \\2 is_data_valid 1 0
+        \\2 is_enabled 1 1
+    );
+    try testing.expect((try t.infoOf(2)).flags.invalid);
+    // Once is enough when it has changed.
+    try t.expect(
+        \\{"seq":3,"nodes":[{"id":2,"role":"textbox","label":"Name","value":"x","disabled":true,"description":"Too short"}]}
+    , .{},
+        \\2 is_enabled 1 0
+        \\2 is_data_valid 0 1
+    );
 }
 
 test "semantic tree: a radio button is selected, not toggled" {

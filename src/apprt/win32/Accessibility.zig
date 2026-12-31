@@ -1364,7 +1364,7 @@ fn raise(self: *Accessibility, event: SemanticTree.Event) Allocator.Error!void {
             @backingInt(v.property),
             v.old,
             v.new,
-            @intFromBool(v.property == .is_enabled or v.property == .is_selected),
+            @intFromBool(v.property == .is_enabled or v.property == .is_selected or v.property == .is_data_valid),
         ),
         .number => |v| ghostty_accessibility_node_raise_number(provider, v.ref, @backingInt(v.property), v.old, v.new),
         .notification => |v| {
