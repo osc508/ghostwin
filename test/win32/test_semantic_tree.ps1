@@ -107,7 +107,7 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99, 100, 101 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
@@ -124,6 +124,8 @@ function Tree {
         @{ id = 94; role = 'alert'; value = 'Disk almost full' }, @{ id = 95; role = 'log'; label = 'Output'; value = 'one' }, @{ id = 96; role = 'timer'; value = '1:00' },
         @{ id = 97; role = 'note'; label = 'Tip' }, @{ id = 98; role = 'figure'; label = 'Chart' }, @{ id = 99; role = 'code'; value = 'make test' },
         @{ id = 100; role = 'button'; label = 'Sort'; expanded = $false; has_popup = 'menu' }, @{ id = 101; role = 'button'; label = 'Rename'; has_popup = 'dialog' },
+        @{ id = 102; role = 'dialog'; label = 'Help'; children = @(103); actions = @('dismiss') },
+        @{ id = 103; role = 'document'; label = 'Keys'; value = 'j is down'; actions = @('scroll_down'); custom_actions = @(@{ id = 7; label = 'Copy' }, @{ id = 9; label = 'Print' }) },
         @{ id = 60; role = 'radio'; label = 'Light'; checked = ($script:theme -eq 60); actions = @('click') },
         @{ id = 61; role = 'radio'; label = 'Dark'; checked = ($script:theme -eq 61); actions = @('click') },
         @{ id = 20; role = 'grid'; label = 'People'; rows = 9; children = 30, 40, 50 },
@@ -146,9 +148,9 @@ while (($n = $in.Read($buffer, 0, 4096)) -gt 0) {
             if ($p[0] -eq '1') { $script:key = $p[6..8] -join '.'; if ([int]$p[5] -band 1) { Send "$e[?2509h" }; if ([int]$p[5] -band 2) { Send "$e[?2510h" } }
             if ($p[0] -eq '2') { Tree }
             if ($p[0] -eq '4') {
-                [IO.File]::AppendAllText($log, "action $($p[2]) $($p[3])`n")
-                if ([int]$p[2] -ge 60) { $script:theme = [int]$p[2]; Tree }
-                elseif ([int]$p[2] -ge 10) { $script:at = [int]$p[2] - 10; Tree }
+                [IO.File]::AppendAllText($log, "action $($p[2..($p.Length - 1)] -join ' ')`n")
+                if ([int]$p[2] -in 60, 61) { $script:theme = [int]$p[2]; Tree }
+                elseif ([int]$p[2] -in 10, 11, 12) { $script:at = [int]$p[2] - 10; Tree }
             }
         } elseif ($matches[2]) {
             $parts = $matches[2].Split(';'); $data = $parts[1]; while ($data.Length % 4) { $data += '=' }
@@ -316,6 +318,21 @@ try {
         if (-not $english) { $word = $button }
         Assert-Equal "$((Element-Of $id).Current.LocalizedControlType); $([Uia]::Property($pane, $id, 30102))" "$word; " "element $id says what it opens"
     }
+
+    # Closing, scrolling, and a program's own actions, which are buttons after what is in the element.
+    Assert-True (-not (Has-Pattern (Element-Of 103) 'Window') -and -not (Has-Pattern (Element-Of 102) 'Scroll')) 'only what the program would do is offered'
+    (Pattern-Of (Element-Of 102) 'Window').Close()
+    Wait-For { (Asked) -match 'action 102 11\n' } 'closing a dialog dismisses it'
+    $scroll = Pattern-Of (Element-Of 103) 'Scroll'
+    Assert-True ($scroll.Current.VerticallyScrollable -and $scroll.Current.VerticalScrollPercent -eq 0) 'what can only go down is at the top'
+    $scroll.ScrollVertical('LargeIncrement')
+    Wait-For { (Asked) -match 'action 103 9\n' } 'scrolling asks the program for a page'
+    $copy = $walker.GetFirstChild((Element-Of 103)); $print = $walker.GetNextSibling($copy)
+    Assert-Equal "$($copy.Current.Name), $($print.Current.Name), $($null -eq $walker.GetNextSibling($print))" 'Copy, Print, True' 'custom actions are in the element'
+    Assert-Equal $copy.Current.LocalizedControlType $button 'and are buttons'
+    Assert-True (-not $copy.Current.IsKeyboardFocusable) 'that the program does not know'
+    (Pattern-Of $print 'Invoke').Invoke()
+    Wait-For { (Asked) -match 'action 103 12 9\n' } 'pressing one does the action'
 
     # Places. Rows are one cell apart, and a point finds what is there.
     $a = $alpha.Current.BoundingRectangle; $b = (Element-Of 11).Current.BoundingRectangle

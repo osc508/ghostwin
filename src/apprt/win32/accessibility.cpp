@@ -16,9 +16,10 @@
 #include <type_traits>
 
 // A node of the program's tree. The pane itself is all zeros, and the other
-// one without an id speaks for programs without a tree.
+// one without an id speaks for programs without a tree. With an action it is a
+// button for one of the node's custom actions.
 struct NodeRef {
-    UINT32 id, instance;
+    UINT32 id, instance, action;
     bool is_pane() const { return id == 0 && instance == 0; }
 };
 
@@ -56,6 +57,9 @@ struct NodeInfo {
         range_value = 1 << 19,
         readonly = 1 << 20,
         range_readonly = 1 << 21,
+        dismissable = 1 << 22,
+        scroll_up = 1 << 23,
+        scroll_down = 1 << 24,
     };
     enum Word : INT32 {
         none, toggle_switch, region, alert, log, timer, note, figure, code,
@@ -643,7 +647,7 @@ HRESULT Provider::range_at(UiaPoint point, NodeRef ref, ITextRangeProvider **res
 // so it can be made whenever a client asks for one. UI Automation tells from
 // the runtime ID that two of them are the same element. All calls fail with
 // UIA_E_ELEMENTNOTAVAILABLE once the node is gone.
-class Node final : public IRawElementProviderSimple,
+class Node final : public IRawElementProviderSimple2,
                    public IRawElementProviderFragment,
                    public IInvokeProvider,
                    public IToggleProvider,
@@ -678,8 +682,8 @@ public:
         if (!result) return E_INVALIDARG;
         *result = nullptr;
         if (iid == __uuidof(IUnknown)) *result = static_cast<IRawElementProviderSimple *>(this);
-        else if (!(find<IRawElementProviderSimple>(iid, result) || find<IRawElementProviderFragment>(iid, result) ||
-                   find<IInvokeProvider>(iid, result) || find<IToggleProvider>(iid, result) ||
+        else if (!(find<IRawElementProviderSimple>(iid, result) || find<IRawElementProviderSimple2>(iid, result) ||
+                   find<IRawElementProviderFragment>(iid, result) || find<IInvokeProvider>(iid, result) || find<IToggleProvider>(iid, result) ||
                    find<ISelectionItemProvider>(iid, result) || find<ISelectionProvider>(iid, result) ||
                    find<IExpandCollapseProvider>(iid, result) || find<IScrollItemProvider>(iid, result) ||
                    find<IValueProvider>(iid, result) || find<IGridProvider>(iid, result) ||
@@ -716,7 +720,8 @@ public:
         // Lets tests and other tools find the program's nodes.
         case UIA_AutomationIdPropertyId: {
             wchar_t text[32];
-            wsprintfW(text, L"osc508-%u", ref.id);
+            if (ref.action) wsprintfW(text, L"osc508-%u-action-%u", ref.id, ref.action);
+            else wsprintfW(text, L"osc508-%u", ref.id);
             return set_string(result, SysAllocString(text));
         }
         }
@@ -782,7 +787,7 @@ public:
     }
     IFACEMETHODIMP GetRuntimeId(SAFEARRAY **result) override {
         if (!result) return E_INVALIDARG;
-        const int id[] = {UiaAppendRuntimeId, static_cast<int>(ref.instance)};
+        const int id[] = {UiaAppendRuntimeId, static_cast<int>(ref.instance), static_cast<int>(ref.action)};
         *result = SafeArrayCreateVector(VT_I4, 0, ARRAYSIZE(id));
         if (!*result) return E_OUTOFMEMORY;
         for (LONG i = 0; i < static_cast<LONG>(ARRAYSIZE(id)); i++) SafeArrayPutElement(*result, &i, const_cast<int *>(&id[i]));
@@ -808,6 +813,8 @@ public:
     IFACEMETHODIMP get_FragmentRoot(IRawElementProviderFragmentRoot **result) override {
         return provider->get_FragmentRoot(result);
     }
+
+    IFACEMETHODIMP ShowContextMenu() override { return act("show_context_menu"); }
 
     IFACEMETHODIMP Invoke() override { return act("click"); }
     IFACEMETHODIMP Toggle() override { return act("click"); }
@@ -1041,6 +1048,84 @@ private:
     }
 };
 
+// Scrolls a page at a time, which is all that the protocol has. The program does
+// not say how far it is, so the percentage only tells whether there is more.
+class NodeScroll final : public NodePattern<IScrollProvider> {
+public:
+    using NodePattern::NodePattern;
+
+    // UIA_ScrollPatternNoScroll, which not every SDK has.
+    static constexpr double no_scroll = -1;
+
+    IFACEMETHODIMP Scroll(ScrollAmount across, ScrollAmount down) override {
+        if (across != ScrollAmount_NoAmount) return UIA_E_INVALIDOPERATION;
+        switch (down) {
+        case ScrollAmount_NoAmount: return S_OK;
+        case ScrollAmount_LargeDecrement:
+        case ScrollAmount_SmallDecrement: return node->act("scroll_up");
+        case ScrollAmount_LargeIncrement:
+        case ScrollAmount_SmallIncrement: return node->act("scroll_down");
+        }
+        return E_INVALIDARG;
+    }
+    IFACEMETHODIMP SetScrollPercent(double across, double down) override {
+        return across == no_scroll && down == no_scroll ? S_OK : UIA_E_INVALIDOPERATION;
+    }
+    IFACEMETHODIMP get_HorizontalScrollPercent(double *result) override { return number(no_scroll, result); }
+    IFACEMETHODIMP get_VerticalScrollPercent(double *result) override {
+        if (!result) return E_INVALIDARG;
+        NodeInfo info;
+        const HRESULT hr = node->info(&info);
+        *result = FAILED(hr) ? no_scroll : !info.is(NodeInfo::scroll_up) ? 0 : info.is(NodeInfo::scroll_down) ? 50 : 100;
+        return hr;
+    }
+    IFACEMETHODIMP get_HorizontalViewSize(double *result) override { return number(100, result); }
+    IFACEMETHODIMP get_VerticalViewSize(double *result) override { return number(50, result); }
+    IFACEMETHODIMP get_HorizontallyScrollable(BOOL *result) override {
+        if (!result) return E_INVALIDARG;
+        *result = FALSE;
+        return S_OK;
+    }
+    IFACEMETHODIMP get_VerticallyScrollable(BOOL *result) override {
+        if (!result) return E_INVALIDARG;
+        *result = TRUE;
+        return S_OK;
+    }
+
+private:
+    static HRESULT number(double value, double *result) {
+        if (!result) return E_INVALIDARG;
+        *result = value;
+        return S_OK;
+    }
+};
+
+// Windows closes things with this pattern, and it is the only way to ask for it.
+class NodeWindow final : public NodePattern<IWindowProvider> {
+public:
+    using NodePattern::NodePattern;
+
+    IFACEMETHODIMP Close() override { return node->act("dismiss"); }
+    IFACEMETHODIMP SetVisualState(WindowVisualState) override { return UIA_E_INVALIDOPERATION; }
+    IFACEMETHODIMP WaitForInputIdle(int, BOOL *result) override { return is(TRUE, result); }
+    IFACEMETHODIMP get_CanMaximize(BOOL *result) override { return is(FALSE, result); }
+    IFACEMETHODIMP get_CanMinimize(BOOL *result) override { return is(FALSE, result); }
+    IFACEMETHODIMP get_IsModal(BOOL *result) override { return node->flag(NodeInfo::dialog, result); }
+    IFACEMETHODIMP get_IsTopmost(BOOL *result) override { return is(FALSE, result); }
+    IFACEMETHODIMP get_WindowVisualState(WindowVisualState *result) override { return is(WindowVisualState_Normal, result); }
+    IFACEMETHODIMP get_WindowInteractionState(WindowInteractionState *result) override {
+        return is(WindowInteractionState_ReadyForUserInteraction, result);
+    }
+
+private:
+    template <typename T>
+    static HRESULT is(T value, T *result) {
+        if (!result) return E_INVALIDARG;
+        *result = value;
+        return S_OK;
+    }
+};
+
 class NodeText final : public NodePattern<ITextProvider2, ITextProvider> {
 public:
     using NodePattern::NodePattern;
@@ -1099,6 +1184,14 @@ HRESULT Node::GetPatternProvider(PATTERNID id, IUnknown **result) {
     case UIA_RangeValuePatternId:
         if (!info.is(NodeInfo::range_value)) break;
         *result = new (std::nothrow) NodeRangeValue(this);
+        return *result ? S_OK : E_OUTOFMEMORY;
+    case UIA_ScrollPatternId:
+        if (!info.is(NodeInfo::scroll_up) && !info.is(NodeInfo::scroll_down)) break;
+        *result = new (std::nothrow) NodeScroll(this);
+        return *result ? S_OK : E_OUTOFMEMORY;
+    case UIA_WindowPatternId:
+        if (!info.is(NodeInfo::dismissable)) break;
+        *result = new (std::nothrow) NodeWindow(this);
         return *result ? S_OK : E_OUTOFMEMORY;
     case UIA_TextPatternId:
     case UIA_TextPattern2Id:

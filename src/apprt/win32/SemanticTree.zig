@@ -26,6 +26,10 @@ const Node = osc508.Node;
 pub const Ref = extern struct {
     id: u32 = 0,
     instance: u32 = 0,
+    /// One of the node's custom actions, or 0 for the node itself. Windows has
+    /// no list of actions, so each of them is a button in the node, after its
+    /// children.
+    action: u32 = 0,
 
     /// The terminal pane, which the tree hangs under.
     pub const pane: Ref = .{};
@@ -34,8 +38,12 @@ pub const Ref = extern struct {
     pub const speaker: Ref = .{ .id = 0, .instance = 1 };
     const first_instance = 2;
 
+    fn at(node: Ref, action: osc508.CustomAction) Ref {
+        return .{ .id = node.id, .instance = node.instance, .action = action.id };
+    }
+
     pub fn eql(a: Ref, b: Ref) bool {
-        return a.id == b.id and a.instance == b.instance;
+        return a.id == b.id and a.instance == b.instance and a.action == b.action;
     }
 };
 
@@ -238,6 +246,12 @@ const View = struct {
     fn ref(self: *const View, id: u32) ?Ref {
         const entry = self.nodes.getPtr(id) orelse return null;
         return if (entry.instance == 0) null else .{ .id = id, .instance = entry.instance };
+    }
+
+    /// The custom actions that the program would do, which are elements too.
+    fn customActions(self: *const View, id: u32) []const osc508.CustomAction {
+        const node = self.get(id) orelse return &.{};
+        return if (node.disabled or !self.snapshot.accepts.numeric) &.{} else node.custom_actions;
     }
 
     fn shown(self: *const View, id: u32) bool {
@@ -482,6 +496,10 @@ fn structureChanged(tmp: Allocator, before: ?*const View, now: ?*const View) All
         if (was == null or is == null or !was.?.eql(is.?)) return true;
         const children = b.get(id).?.children;
         if (!std.mem.eql(u32, a.get(id).?.children, children)) return true;
+        const actions = b.customActions(id);
+        const old = a.customActions(id);
+        if (actions.len != old.len) return true;
+        for (actions, old) |x, y| if (x.id != y.id or !eql(x.label, y.label)) return true;
         try todo.appendSlice(tmp, children);
     }
     return false;
@@ -761,26 +779,34 @@ pub fn navigate(self: *const SemanticTree, from: Ref, direction: Direction) erro
         return if (self.has_speaker) .speaker else null;
     }
     const view, const entry = try self.find(from);
+    const actions = view.customActions(from.id);
+    if (from.action != 0) {
+        const node: Ref = .{ .id = from.id, .instance = from.instance };
+        const i = indexOfAction(actions, from.action) orelse return error.Closed;
+        return switch (direction) {
+            .parent => node,
+            .next => for (i + 1..actions.len) |j| {
+                if (indexOfAction(actions, actions[j].id) == j) break node.at(actions[j]);
+            } else null,
+            .previous => if (i > 0) lastAction(node, actions[0..i]) else lastChild(view, entry.node),
+            .first_child, .last_child => null,
+        };
+    }
     switch (direction) {
         .parent => return if (entry.parent == 0 or from.id == view.snapshot.tree.root) .pane else view.ref(entry.parent),
         .first_child => {
             for (entry.node.children) |id| if (view.ref(id)) |ref| return ref;
-            return null;
+            return if (actions.len > 0) from.at(actions[0]) else null;
         },
-        .last_child => {
-            var i = entry.node.children.len;
-            while (i > 0) {
-                i -= 1;
-                if (view.ref(entry.node.children[i])) |ref| return ref;
-            }
-            return null;
-        },
+        .last_child => return lastAction(from, actions) orelse lastChild(view, entry.node),
         .next, .previous => {
             if (from.id == view.snapshot.tree.root) return null;
             const siblings = (view.get(entry.parent) orelse return null).children;
             var i = std.mem.findScalar(u32, siblings, from.id) orelse return null;
             if (direction == .next) {
                 for (siblings[i + 1 ..]) |id| if (view.ref(id)) |ref| return ref;
+                const around = view.customActions(entry.parent);
+                if (around.len > 0) return (view.ref(entry.parent) orelse return null).at(around[0]);
             } else while (i > 0) {
                 i -= 1;
                 if (view.ref(siblings[i])) |ref| return ref;
@@ -788,6 +814,31 @@ pub fn navigate(self: *const SemanticTree, from: Ref, direction: Direction) erro
             return null;
         },
     }
+}
+
+fn lastChild(view: *const View, node: *const Node) ?Ref {
+    var i = node.children.len;
+    while (i > 0) {
+        i -= 1;
+        if (view.ref(node.children[i])) |ref| return ref;
+    }
+    return null;
+}
+
+/// A program can use an id twice, by mistake. Only the first one counts, or
+/// going to the next element would never end.
+fn lastAction(node: Ref, actions: []const osc508.CustomAction) ?Ref {
+    var i = actions.len;
+    while (i > 0) {
+        i -= 1;
+        if (indexOfAction(actions, actions[i].id) == i) return node.at(actions[i]);
+    }
+    return null;
+}
+
+fn indexOfAction(actions: []const osc508.CustomAction, id: u32) ?usize {
+    for (actions, 0..) |action, i| if (action.id == id) return i;
+    return null;
 }
 
 /// Whether the user types into the element with the focus.
@@ -799,6 +850,7 @@ fn find(self: *const SemanticTree, ref: Ref) error{Closed}!struct { *const View,
     const view = if (self.view) |*view| view else return error.Closed;
     const entry = view.nodes.getPtr(ref.id) orelse return error.Closed;
     if (entry.instance == 0 or entry.instance != ref.instance) return error.Closed;
+    if (ref.action != 0 and indexOfAction(view.customActions(ref.id), ref.action) == null) return error.Closed;
     return .{ view, entry };
 }
 
@@ -885,13 +937,17 @@ pub const Info = extern struct {
         readonly: bool = true,
         /// The user cannot change its number.
         range_readonly: bool = true,
-        _: u10 = 0,
+        dismissable: bool = false,
+        scroll_up: bool = false,
+        scroll_down: bool = false,
+        _: u7 = 0,
     };
 };
 
 pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }!Info {
     if (ref.eql(.speaker)) return .{ .control_type = .status_bar, .flags = .{} };
     const view, const entry = try self.find(ref);
+    if (ref.action != 0) return .{ .control_type = .button, .flags = .{ .invoke = true } };
     const node = entry.node;
     const accepts = view.snapshot.accepts;
     const role = node.role;
@@ -936,6 +992,9 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .range_value = node.num != null,
             .readonly = if (isSpinButton(node)) range_readonly else node.readonly or !text_field,
             .range_readonly = range_readonly,
+            .dismissable = can(node, accepts, "dismiss"),
+            .scroll_up = can(node, accepts, "scroll_up"),
+            .scroll_down = can(node, accepts, "scroll_down"),
         },
         .word = .of(node, named),
         .pos = count(node.pos),
@@ -958,6 +1017,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
 /// without words of its own it is the number. The text may point into the tree.
 pub fn valueOf(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const u8 {
     const node = try self.nodeOf(ref);
+    if (ref.action != 0) return "";
     if (node.value) |value| return value;
     return if (isSpinButton(node)) plainNumber(tmp, node.num.?) else "";
 }
@@ -988,6 +1048,10 @@ fn count(value: ?u32) i32 {
 pub fn name(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const u8 {
     if (ref.eql(.speaker)) return "";
     const view, const entry = try self.find(ref);
+    if (ref.action != 0) {
+        const actions = view.customActions(ref.id);
+        return actions[indexOfAction(actions, ref.action).?].label;
+    }
     const text = try nameOf(tmp, view, entry.node);
     if (text.len > 0 or ref.id != view.snapshot.tree.root) return text;
     return view.snapshot.tree.name;
@@ -996,12 +1060,14 @@ pub fn name(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
 pub fn help(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const u8 {
     if (ref.eql(.speaker)) return "";
     const view, const entry = try self.find(ref);
+    if (ref.action != 0) return "";
     return helpText(tmp, view, entry.node);
 }
 
 /// The nearest element around this one that selects among others.
 pub fn container(self: *const SemanticTree, ref: Ref) error{Closed}!?Ref {
     const view, const entry = try self.find(ref);
+    if (ref.action != 0) return null;
     var id = entry.parent;
     while (view.nodes.getPtr(id)) |parent| : (id = parent.parent)
         if (isContainer(parent.node) and belongs(entry.node, parent.node)) return view.ref(id);
@@ -1011,6 +1077,7 @@ pub fn container(self: *const SemanticTree, ref: Ref) error{Closed}!?Ref {
 /// The selected elements below this one, in the order of the tree.
 pub fn selection(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const Ref {
     const view, const entry = try self.find(ref);
+    if (ref.action != 0) return &.{};
     var result: std.ArrayList(Ref) = .empty;
     var todo: std.ArrayList(u32) = .empty;
     try appendReversed(tmp, &todo, entry.node.children);
@@ -1110,6 +1177,7 @@ const Table = struct {
 fn tableOf(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }!?struct { Ref, Table } {
     if (ref.eql(.speaker)) return null;
     const view, const entry = try self.find(ref);
+    if (ref.action != 0) return null;
     if (isTable(entry.node)) return .{ ref, try .of(tmp, view, entry.node) };
     if (!isCell(entry.node)) return null;
     var id = entry.parent;
@@ -1353,7 +1421,7 @@ fn livenessOf(node: *const Node) osc508.Live {
 /// when it is.
 fn can(node: *const Node, accepts: osc508.Accepts, action: []const u8) bool {
     if (node.disabled or !node.accepts(action)) return false;
-    return if (eql(action, "set_value")) accepts.text else accepts.numeric;
+    return if (eql(action, "set_value") or eql(action, "set_selection")) accepts.text else accepts.numeric;
 }
 
 /// UI Automation's ToggleState, or null for what cannot be toggled.
@@ -2172,6 +2240,76 @@ test "semantic tree: a spin button's number is its value too" {
     try t.expect(
         \\{"seq":3,"nodes":[{"id":4,"role":"spinbutton","label":"Day","num":2,"value":"Tuesday"}]}
     , .{ .key = .other }, "4 value 'Monday' 'Tuesday'\n4 range_value 1 2");
+}
+
+test "semantic tree: custom actions are buttons" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"Files","nodes":[
+        \\{"id":1,"role":"list","children":[2,3]},
+        \\{"id":2,"role":"listitem","label":"main.zig","custom_actions":[{"id":7,"label":"Stage"},{"id":7,"label":"Again"},{"id":3,"label":"Discard"}]},
+        \\{"id":3,"role":"listitem","label":"build.zig","children":[4],"custom_actions":[{"id":7,"label":"Stage"}]},
+        \\{"id":4,"role":"text","label":"changed"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    const file = t.ref(2);
+    const stage = (try t.tree.navigate(file, .first_child)).?;
+    const discard = (try t.tree.navigate(file, .last_child)).?;
+    try testing.expectEqual(7, stage.action);
+    try testing.expectEqual(3, discard.action);
+    try testing.expectEqual(discard, (try t.tree.navigate(stage, .next)).?);
+    try testing.expectEqual(null, try t.tree.navigate(discard, .next));
+    try testing.expectEqual(stage, (try t.tree.navigate(discard, .previous)).?);
+    try testing.expectEqual(null, try t.tree.navigate(stage, .previous));
+    try testing.expectEqual(file, (try t.tree.navigate(stage, .parent)).?);
+    try testing.expectEqual(null, try t.tree.navigate(stage, .first_child));
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("Stage", try t.tree.name(arena.allocator(), stage));
+    const info_ = try t.tree.info(arena.allocator(), stage);
+    try testing.expect(info_.control_type == .button and info_.flags.invoke and !info_.flags.focusable);
+
+    // They come after the children.
+    const changed = (try t.tree.navigate(t.ref(3), .first_child)).?;
+    try testing.expectEqual(t.ref(4), changed);
+    const other = (try t.tree.navigate(changed, .next)).?;
+    try testing.expectEqual(Ref{ .id = 3, .instance = t.ref(3).instance, .action = 7 }, other);
+    try testing.expectEqual(changed, (try t.tree.navigate(other, .previous)).?);
+
+    // Without the first, the second one is still the same element.
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"listitem","label":"main.zig","custom_actions":[{"id":3,"label":"Discard"}]}]}
+    , .{}, "structure");
+    try testing.expectError(error.Closed, t.tree.nodeOf(stage));
+    try testing.expectEqual(discard, (try t.tree.navigate(file, .first_child)).?);
+
+    // The program can no longer be asked.
+    t.accepts.numeric = false;
+    try t.expect("", .{}, "structure");
+    try testing.expectError(error.Closed, t.tree.nodeOf(discard));
+    try testing.expectEqual(null, try t.tree.navigate(file, .first_child));
+}
+
+test "semantic tree: what can be scrolled and closed" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":3,"name":"Help","nodes":[
+        \\{"id":1,"role":"dialog","label":"Help","children":[2,3],"actions":["dismiss"]},
+        \\{"id":2,"role":"document","value":"Keys","actions":["scroll_down"]},
+        \\{"id":3,"role":"button","label":"OK","actions":["click"]}]}
+    , .{},
+        \\structure
+        \\3 focus_changed
+    );
+    const dialog = (try t.infoOf(1)).flags;
+    try testing.expect(dialog.dismissable and !dialog.scroll_up and !dialog.scroll_down);
+    const page = (try t.infoOf(2)).flags;
+    try testing.expect(!page.dismissable and !page.scroll_up and page.scroll_down);
 }
 
 test "semantic tree: a paragraph that only holds others is left out" {

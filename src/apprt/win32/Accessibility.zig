@@ -1246,9 +1246,11 @@ const exports = struct {
         }.f);
     }
 
-    /// Ask the program to do one of the actions without parameters.
+    /// Ask the program to do one of the actions without parameters. A click on
+    /// one of a node's custom actions is that action.
     export fn ghostty_accessibility_node_act(self: *Accessibility, ref: Ref, action: [*:0]const u8) i32 {
         const standard = std.meta.stringToEnum(StandardAction, std.mem.span(action)) orelse return E_INVALIDARG;
+        if (ref.action != 0 and standard == .click) return self.act(ref, .{ .custom = @intCast(ref.action) });
         return self.act(ref, .{ .standard = standard });
     }
 
@@ -1287,6 +1289,7 @@ fn act(self: *Accessibility, ref: Ref, action: terminal.osc508.Action) i32 {
     defer self.mutex.unlock();
     const core = self.core orelse return UIA_E_ELEMENTNOTAVAILABLE;
     _ = self.tree.nodeOf(ref) catch |err| return hresult(err);
+    if (ref.action != 0 and action != .custom) return UIA_E_NOTSUPPORTED;
     const sent = core.semanticTreeAction(ref.id, action) catch |err| {
         log.warn("could not send a semantic tree action: {}", .{err});
         return E_OUTOFMEMORY;
