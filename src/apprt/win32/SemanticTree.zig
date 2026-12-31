@@ -381,6 +381,7 @@ fn buildView(self: *SemanticTree, arena: ArenaAllocator, snapshot: ?Snapshot) Al
     };
     const alloc = view.arena.allocator();
     const tree = &view.snapshot.tree;
+    tree.nodes = try withGroupText(alloc, tree);
     if (tree.region) |region|
         view.top = @as(i64, view.snapshot.grid.cursor_row) - @as(i64, region.above());
 
@@ -412,6 +413,57 @@ fn buildView(self: *SemanticTree, arena: ArenaAllocator, snapshot: ?Snapshot) Al
         return null;
     }
     return view;
+}
+
+/// The id of the text inside the node with this id. Programs can use any id,
+/// but hardly do such large ones.
+fn groupTextId(id: u32) u32 {
+    return id ^ (1 << 31);
+}
+
+/// The nodes, with the text of each alert, log, timer, note and figure moved
+/// from its value to a text node inside it, as in a browser. They are groups,
+/// and Narrator does not say the value of a group, or read one that has a name
+/// and nothing in it.
+///
+/// What the user can move the focus to keeps it, because a screen reader says
+/// the value of what has the focus, and what changes about it, but not the text
+/// inside it. So does text with a caret.
+fn withGroupText(alloc: Allocator, tree: *const osc508.Tree.Snapshot) Allocator.Error![]const Node {
+    var ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var nodes: std.ArrayList(Node) = .empty;
+    for (tree.nodes, 0..) |*node, i| {
+        const is_group = isGroupWithValue(node) or (eql(node.role, "alert") and !isEmpty(node.value));
+        if (!is_group or node.sel != null or node.actions.len > 0 or node.id == tree.focus) continue;
+        if (nodes.items.len == 0) {
+            try ids.ensureTotalCapacity(alloc, @intCast(tree.nodes.len));
+            for (tree.nodes) |*other| ids.putAssumeCapacity(other.id, {});
+            try nodes.appendSlice(alloc, tree.nodes);
+        }
+        const text: Node = .{
+            .id = groupTextId(node.id),
+            .role = "text",
+            .value = node.value,
+            .bounds = node.bounds,
+        };
+        if (ids.contains(text.id)) continue;
+        const children = try alloc.alloc(u32, node.children.len + 1);
+        children[0] = text.id;
+        @memcpy(children[1..], node.children);
+        nodes.items[i].value = null;
+        nodes.items[i].children = children;
+        try nodes.append(alloc, text);
+    }
+    return if (nodes.items.len > 0) nodes.items else tree.nodes;
+}
+
+/// The text inside a node that its value was moved to, or null. A program that
+/// sends the same thing by itself means the same with it.
+fn groupText(view: *const View, node: *const Node) ?[]const u8 {
+    if (node.children.len == 0 or node.children[0] != groupTextId(node.id)) return null;
+    if (!isAny(node.role, &.{ "alert", "log", "timer", "note", "figure" })) return null;
+    const text = view.get(node.children[0]) orelse return null;
+    return if (eql(text.role, "text")) text.value else null;
 }
 
 fn structureChanged(tmp: Allocator, before: ?*const View, now: ?*const View) Allocator.Error!bool {
@@ -844,7 +896,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .dialog = eql(role, "dialog") or eql(role, "alertdialog"),
             .heading = eql(role, "heading"),
             // So does a row.
-            .control = (entry.type != .group and !eql(role, "row")) or named or isGroupWithValue(node),
+            .control = (entry.type != .group and !eql(role, "row")) or named or isGroupWithValue(node) or groupText(view, node) != null,
             // A radio button is selected instead.
             .invoke = toggle == null and can(node, accepts, "click") and !(eql(role, "radio") and selected != null),
             .toggle = toggle != null,
@@ -1333,7 +1385,7 @@ fn textOfAll(tmp: Allocator, view: *const View, ids: []const u32) Allocator.Erro
     var all: std.ArrayList(u8) = .empty;
     for (ids) |id| {
         const node = view.get(id) orelse continue;
-        const text = node.label orelse node.value orelse "";
+        const text = node.label orelse groupText(view, node) orelse node.value orelse "";
         try appendPart(tmp, &all, osc508.clip(text, osc508.max_related_text_bytes -| all.items.len), " ");
         if (all.items.len >= osc508.max_related_text_bytes) break;
     }
@@ -1721,9 +1773,61 @@ test "semantic tree: roles without a control type have a word" {
         try testing.expectEqual(@backingInt(live), found.live);
         try t.expectName(id, label);
     }
-    try testing.expect((try t.infoOf(7)).flags.value and (try t.infoOf(12)).flags.value);
+    for ([_]u32{ 6, 7, 12 }, [_][]const u8{ "one", "1:00", "one" }) |id, text| {
+        // It would be said twice if the group had it too.
+        try testing.expect(!(try t.infoOf(id)).flags.value);
+        const inside = t.ref(groupTextId(id));
+        try testing.expect((try t.tree.navigate(t.ref(id), .first_child)).?.eql(inside));
+        try testing.expect((try t.tree.navigate(inside, .parent)).?.eql(t.ref(id)));
+        try testing.expectEqual(null, try t.tree.navigate(inside, .next));
+        const found = try t.infoOf(inside.id);
+        try testing.expect(found.control_type == .text and found.flags.control and !found.flags.value and !found.flags.focusable);
+        try t.expectName(inside.id, text);
+    }
     try testing.expect(!(try t.infoOf(10)).flags.value and !(try t.infoOf(11)).flags.value);
-    try t.expectValue(7, "1:00");
+}
+
+test "semantic tree: the text of a group is in it, unless the focus can be on the group" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5,6,7,8]},
+        \\{"id":2,"role":"log","label":"Focused","value":"one"},
+        \\{"id":3,"role":"note","label":"Tip","value":"x","actions":["focus"]},
+        \\{"id":4,"role":"log","label":"Text","value":"x","sel":{"anchor":0,"focus":0}},
+        \\{"id":5,"role":"note","value":"x"},
+        \\{"id":2147483653,"role":"button","label":"In the way"},
+        \\{"id":6,"role":"log","label":"Output","value":"one","children":[9],"bounds":[0,1,20,2]},
+        \\{"id":7,"role":"button","labelled_by":[8]},
+        \\{"id":8,"role":"timer","value":"1:00","children":[2147483653]},
+        \\{"id":9,"role":"link","label":"More"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    for ([_]u32{ 2, 3, 4, 5 }) |id| try testing.expectEqual(null, try t.tree.navigate(t.ref(id), .first_child));
+    for ([_]u32{ 2, 3, 5 }) |id| try testing.expect((try t.infoOf(id)).flags.value);
+    // It comes before what the program put into the log, and is where the log is.
+    const inside = t.ref(groupTextId(6));
+    try testing.expect((try t.tree.navigate(t.ref(6), .first_child)).?.eql(inside));
+    try testing.expect((try t.tree.navigate(inside, .next)).?.eql(t.ref(9)));
+    try testing.expectEqual(try t.tree.cells(testing.allocator, t.ref(6)), try t.tree.cells(testing.allocator, inside));
+    // What refers to a timer still gets the time.
+    try t.expectName(7, "1:00");
+
+    // A screen reader says the new value of what has the focus.
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"log","label":"Focused","value":"two"}]}
+    , .{}, "2 value 'one' 'two'");
+    // It moves when the focus does.
+    try t.expect(
+        \\{"seq":3,"focus":7,"nodes":[{"id":7,"role":"button","labelled_by":[8]}]}
+    , .{},
+        \\structure
+        \\7 focus_changed
+    );
+    try t.expectName(groupTextId(2), "two");
 }
 
 test "semantic tree: a timer and a log are quiet, and an alert is not" {
@@ -1746,14 +1850,20 @@ test "semantic tree: a timer and a log are quiet, and an alert is not" {
         \\{"seq":3,"nodes":[{"id":4,"role":"log","value":"one\ntwo"}]}
         ,
     };
-    const expected = [_][]const u8{ "3 value '1:00' '0:59'", "4 value 'one' 'one\ntwo'" };
+    // The elements that change are the texts in them, 1 << 31 further.
+    const expected = [_][]const u8{
+        "2147483651 value '1:00' '0:59'\n2147483651 name '1:00' '0:59'",
+        "2147483652 value 'one' 'one\ntwo'\n2147483652 name 'one' 'one\ntwo'",
+    };
     for (quiet, expected) |json, events| try t.expect(json, .{}, events);
     try t.expect(
         \\{"seq":4,"nodes":[{"id":5,"role":"alert","value":"Disk full"}]}
     , .{},
-        \\5 name '' 'Disk full'
+        \\structure
         \\2 important_all 'Disk full'
     );
+    try t.expectName(5, "");
+    try t.expectName(groupTextId(5), "Disk full");
 }
 
 test "semantic tree: a radio button is selected, not toggled" {

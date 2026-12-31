@@ -296,7 +296,16 @@ try {
     }
     Assert-Equal (Element-Left-Out 92).Current.LocalizedControlType $group 'a region without a name is only a group'
     Assert-True (-not (Element-Left-Out 92).Current.IsControlElement) 'and is left out'
-    Assert-Equal (Pattern-Of (Element-Of 96) 'Value').Current.Value '1:00' 'a timer without a name has its time'
+    # The text of these is an element inside them, with an id that is 1 -shl 31 further. AutomationId has it without a sign.
+    foreach ($case in @(94, '', 'Disk almost full'), @(95, 'Output', 'one'), @(96, '', '1:00')) {
+        $id, $name, $text = $case
+        $group = Element-Of $id; $inside = $walker.GetFirstChild($group)
+        Assert-Equal $group.Current.Name $name "the name of element $id"
+        Assert-Equal $inside.Current.Name $text "the text in element $id"
+        Assert-Equal $inside.Current.ControlType ([System.Windows.Automation.ControlType]::Text) "it is a text element in $id"
+        Assert-True ($null -eq $walker.GetNextSibling($inside)) "nothing else is in $id"
+        Assert-True (-not (Has-Pattern $group 'Value')) "element $id does not have it as a value too"
+    }
     Assert-True (-not (Has-Pattern (Element-Of 99) 'Value')) 'code is not said twice'
 
     # Places. Rows are one cell apart, and a point finds what is there.
