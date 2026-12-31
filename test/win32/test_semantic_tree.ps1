@@ -107,7 +107,7 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99, 100, 101 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
@@ -123,6 +123,7 @@ function Tree {
         @{ id = 92; role = 'region'; children = @(93) }, @{ id = 93; role = 'button'; label = 'Loose'; actions = @('click') },
         @{ id = 94; role = 'alert'; value = 'Disk almost full' }, @{ id = 95; role = 'log'; label = 'Output'; value = 'one' }, @{ id = 96; role = 'timer'; value = '1:00' },
         @{ id = 97; role = 'note'; label = 'Tip' }, @{ id = 98; role = 'figure'; label = 'Chart' }, @{ id = 99; role = 'code'; value = 'make test' },
+        @{ id = 100; role = 'button'; label = 'Sort'; expanded = $false; has_popup = 'menu' }, @{ id = 101; role = 'button'; label = 'Rename'; has_popup = 'dialog' },
         @{ id = 60; role = 'radio'; label = 'Light'; checked = ($script:theme -eq 60); actions = @('click') },
         @{ id = 61; role = 'radio'; label = 'Dark'; checked = ($script:theme -eq 61); actions = @('click') },
         @{ id = 20; role = 'grid'; label = 'People'; rows = 9; children = 30, 40, 50 },
@@ -307,6 +308,14 @@ try {
         Assert-True (-not (Has-Pattern $group 'Value')) "element $id does not have it as a value too"
     }
     Assert-True (-not (Has-Pattern (Element-Of 99) 'Value')) 'code is not said twice'
+
+    # What a button opens is a word in English. It isn't in AriaProperties, because JAWS would no longer
+    # say when the button is expanded or collapsed.
+    foreach ($case in @(100, 'menu button'), @(101, 'button, opens dialog'), @(7, $button)) {
+        $id, $word = $case
+        if (-not $english) { $word = $button }
+        Assert-Equal "$((Element-Of $id).Current.LocalizedControlType); $([Uia]::Property($pane, $id, 30102))" "$word; " "element $id says what it opens"
+    }
 
     # Places. Rows are one cell apart, and a point finds what is there.
     $a = $alpha.Current.BoundingRectangle; $b = (Element-Of 11).Current.BoundingRectangle
