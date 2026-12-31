@@ -82,7 +82,8 @@ pub const ControlType = enum(i32) {
     separator = 50038,
 
     /// These follow the ARIA mappings that browsers use,
-    /// https://www.w3.org/TR/core-aam/.
+    /// https://www.w3.org/TR/core-aam/. But a tabpanel is a pane there, and
+    /// NVDA leaves out what a pane is called.
     const roles = std.StaticStringMap(ControlType).initComptime(.{
         .{ "alertdialog", .pane },           .{ "button", .button },
         .{ "cell", .data_item },             .{ "checkbox", .checkbox },
@@ -103,7 +104,7 @@ pub const ControlType = enum(i32) {
         .{ "slider", .slider },              .{ "spinbutton", .spinner },
         .{ "status", .status_bar },          .{ "switch", .button },
         .{ "tab", .tab_item },               .{ "table", .table },
-        .{ "tablist", .tab },                .{ "tabpanel", .pane },
+        .{ "tablist", .tab },                .{ "tabpanel", .group },
         .{ "terminal", .document },          .{ "text", .text },
         .{ "textbox", .edit },               .{ "toolbar", .tool_bar },
         .{ "tooltip", .tool_tip },           .{ "tree", .tree },
@@ -1960,6 +1961,19 @@ test "semantic tree: a change inside two live regions is announced once" {
         \\4 name 'Started' 'Nearly done'
         \\2 all 'Nearly done'
     );
+}
+
+test "semantic tree: a tab panel is a group, whose name NVDA says" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":3,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2]},
+        \\{"id":2,"role":"tabpanel","label":"Editor","children":[3]},
+        \\{"id":3,"role":"button","label":"Tab size"}]}
+    , .{}, "structure\n3 focus_changed");
+    try testing.expectEqual(ControlType.group, (try t.infoOf(2)).control_type);
+    try t.expectName(2, "Editor");
 }
 
 test "semantic tree: roles without a control type have a word" {
