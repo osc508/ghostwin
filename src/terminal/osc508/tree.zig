@@ -311,6 +311,15 @@ pub const Node = struct {
         return false;
     }
 
+    /// Whether the value can have newlines and tabs (§12.1).
+    pub fn hasLines(self: *const Node) bool {
+        if (self.multiline) return true;
+        for ([_][]const u8{ "document", "code", "log" }) |role| {
+            if (std.mem.eql(u8, self.role, role)) return true;
+        }
+        return false;
+    }
+
     pub fn acceptsCustom(self: *const Node, id: u16) bool {
         for (self.custom_actions) |a| if (a.id == id) return true;
         return false;
@@ -340,12 +349,7 @@ pub const Node = struct {
         }
         if (self.value) |value| {
             if (value.len > max_value_bytes) return error.LimitExceeded;
-            const multiline = self.multiline or for ([_][]const u8{
-                "document", "code", "log",
-            }) |role| {
-                if (std.mem.eql(u8, self.role, role)) break true;
-            } else false;
-            self.value = try clean(alloc, value, multiline);
+            self.value = try clean(alloc, value, self.hasLines());
         }
     }
 };
