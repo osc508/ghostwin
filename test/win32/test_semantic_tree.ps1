@@ -112,7 +112,13 @@ $in = [Console]::OpenStandardInput(); $out = [Console]::OpenStandardOutput()
 function Send([string]$s) { $b = [Text.Encoding]::UTF8.GetBytes($s); $out.Write($b, 0, $b.Length); $out.Flush() }
 function Message([string]$head, $data) {
     $json = ConvertTo-Json $data -Compress -Depth 9
-    Send ("$e]508;${head}:k=$script:key;" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=') + [char]27 + '\')
+    $code = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('='); $parts = [Math]::Ceiling($code.Length / 3900)
+    # A sequence has at most 4096 bytes, so a longer message goes in parts.
+    for ($n = 0; $n -lt $parts; $n++) {
+        $part = $code.Substring($n * 3900, [Math]::Min(3900, $code.Length - $n * 3900))
+        $more = if ($parts -gt 1) { ":i=1:n=${n}:m=$([int]($n -lt $parts - 1))" } else { '' }
+        Send ("$e]508;$head${more}:k=$script:key;$part" + [char]27 + '\')
+    }
 }
 $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $script:theme = 61; $script:seq = 0; $script:name = 'gr' + [char]0xFC + 'n'
 function Tree {
@@ -198,7 +204,7 @@ try {
     Assert-Equal $root.Current.Name 'picker, Picker' 'the tree is under the pane, with the name of the program'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
-    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme, ControlType.Text You can, ControlType.Hyperlink work offline, ControlType.Text in between., ControlType.Text Both versions stay., ControlType.Group Builds, ControlType.Button Loose, ControlType.Group Disk almost full, ControlType.Group Output, ControlType.Group , ControlType.Group Tip, ControlType.Group Chart, ControlType.Text make test' 'its elements are in order'
+    Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme, ControlType.Text You can, ControlType.Hyperlink work offline, ControlType.Text in between., ControlType.Text Both versions stay., ControlType.Group Builds, ControlType.Button Loose, ControlType.Group , ControlType.Group Output, ControlType.Group , ControlType.Group Tip, ControlType.Group Chart, ControlType.Text make test, ControlType.Button Sort, ControlType.Button Rename, ControlType.Pane Help' 'its elements are in order'
     Assert-True ($walker.GetParent((Element-Of 12)) -eq (Element-Of 3)) 'an option is in its list'
     Assert-True (-not (Has-Pattern ($automation::FromHandle($pane)) 'Text')) 'the text of the screen is out of the way'
 
