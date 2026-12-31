@@ -60,6 +60,7 @@ struct NodeInfo {
         dismissable = 1 << 22,
         scroll_up = 1 << 23,
         scroll_down = 1 << 24,
+        busy = 1 << 25,
     };
     enum Word : INT32 {
         none, toggle_switch, region, alert, log, timer, note, figure, code,
@@ -72,7 +73,7 @@ struct NodeInfo {
     double num, min, max, step;
     bool is(Flag flag) const { return flags & flag; }
 };
-enum class NodeString : int { name, help, value };
+enum class NodeString : int { name, help, value, language };
 
 // The same as SemanticTree.Place: a table, or where a cell is in one.
 struct NodePlace {
@@ -110,6 +111,7 @@ HRESULT ghostty_accessibility_node_string(void *state, NodeRef ref, NodeString w
 HRESULT ghostty_accessibility_node_rect(void *state, NodeRef ref, double *result);
 HRESULT ghostty_accessibility_node_container(void *state, NodeRef ref, NodeRef *result);
 HRESULT ghostty_accessibility_node_selection(void *state, NodeRef ref, HRESULT (*add)(void *context, NodeRef ref), void *context);
+HRESULT ghostty_accessibility_node_controls(void *state, NodeRef ref, HRESULT (*add)(void *context, NodeRef ref), void *context);
 HRESULT ghostty_accessibility_node_place(void *state, NodeRef ref, NodePlace *result);
 HRESULT ghostty_accessibility_node_headers(void *state, NodeRef ref, Axis axis, HRESULT (*add)(void *context, NodeRef ref), void *context);
 HRESULT ghostty_accessibility_node_cell(void *state, NodeRef ref, UINT32 row, UINT32 col, NodeRef *result);
@@ -178,6 +180,23 @@ void set_bool(VARIANT *result, bool value) {
 void set_int(VARIANT *result, INT32 value) {
     result->vt = VT_I4;
     result->lVal = value;
+}
+
+// Whether the words of Windows are in English, and so can have ours among them.
+bool is_english() { return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH; }
+
+// The language of a node as Windows numbers it, or 0 if it does not say or
+// Windows has no number for it. A language without a country gets the usual one.
+HRESULT node_culture(void *state, NodeRef ref, LCID *result) {
+    *result = 0;
+    BSTR name = nullptr;
+    const HRESULT hr = ghostty_accessibility_node_string(state, ref, NodeString::language, &name);
+    if (FAILED(hr)) return hr;
+    // Without a name it would be the language of no country in particular.
+    if (SysStringLen(name) > 0) *result = LocaleNameToLCID(name, 0);
+    if (*result == LOCALE_CUSTOM_UNSPECIFIED) *result = 0;
+    SysFreeString(name);
+    return S_OK;
 }
 
 // A vector of one range, or an empty one without a range.
@@ -513,7 +532,7 @@ public:
         return ghostty_accessibility_range_expand(state, &position, unit);
     }
     // Text attributes, such as colors, are not exposed, other than whether
-    // the user can type in a field.
+    // the user can type in a field, and its language.
     IFACEMETHODIMP FindAttribute(TEXTATTRIBUTEID, VARIANT, BOOL, ITextRangeProvider **result) override {
         if (!result) return E_INVALIDARG;
         *result = nullptr;
@@ -538,6 +557,15 @@ public:
             const HRESULT hr = ghostty_accessibility_node_info(state, position.ref, &info);
             if (SUCCEEDED(hr)) set_bool(result, info.is(NodeInfo::readonly));
             return hr;
+        }
+        if (id == UIA_CultureAttributeId && !position.ref.is_pane()) {
+            LCID culture;
+            const HRESULT hr = node_culture(state, position.ref, &culture);
+            if (FAILED(hr)) return hr;
+            if (culture) {
+                set_int(result, culture);
+                return S_OK;
+            }
         }
         const HRESULT hr = api.not_supported(&result->punkVal);
         if (SUCCEEDED(hr)) result->vt = VT_UNKNOWN;
@@ -741,8 +769,36 @@ public:
             static const wchar_t *const words[] = {nullptr, L"toggle switch", L"region", L"alert", L"log", L"timer", L"note", L"figure", L"code",
                 L"menu button", L"button, opens list", L"button, opens tree", L"button, opens grid", L"button, opens dialog"};
             static_assert(ARRAYSIZE(words) == NodeInfo::dialog_button + 1);
-            if (info.word != NodeInfo::none && PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH)
+            if (info.word != NodeInfo::none && is_english())
                 return set_string(result, SysAllocString(words[info.word]));
+            break;
+        }
+        // UI Automation has no property for whether an element is busy. Browsers say it
+        // in AriaProperties, but NVDA, JAWS and Narrator do not say it from there, and another one
+        // in there kept JAWS from saying whether a button is expanded.
+        case UIA_ItemStatusPropertyId:
+            if (info.is(NodeInfo::busy) && is_english()) return set_string(result, SysAllocString(L"busy"));
+            break;
+        case UIA_CulturePropertyId: {
+            LCID culture;
+            const HRESULT found = node_culture(state, ref, &culture);
+            if (FAILED(found)) return found;
+            if (culture) set_int(result, culture);
+            break;
+        }
+        case UIA_ControllerForPropertyId: {
+            SAFEARRAY *controls = nullptr;
+            const HRESULT found = elements(&controls, [this](auto add, void *context) {
+                return ghostty_accessibility_node_controls(state, ref, add, context);
+            });
+            if (FAILED(found)) return found;
+            LONG last = -1;
+            if (FAILED(SafeArrayGetUBound(controls, 1, &last)) || last < 0) {
+                SafeArrayDestroy(controls);
+                break;
+            }
+            result->vt = VT_UNKNOWN | VT_ARRAY;
+            result->parray = controls;
             break;
         }
         // A region is a place to jump to. A custom landmark needs a word, and
@@ -1314,6 +1370,7 @@ extern "C" void ghostty_accessibility_node_raise(Provider *pane, NodeRef ref, EV
 
 // The caller keeps the strings.
 extern "C" void ghostty_accessibility_node_raise_string(Provider *pane, NodeRef ref, PROPERTYID property, BSTR old, BSTR now) {
+    if (property == UIA_ItemStatusPropertyId && !is_english()) return;
     const Element element(pane, ref);
     VARIANT a = {}, b = {};
     set_string(&a, old);

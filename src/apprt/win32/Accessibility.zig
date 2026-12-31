@@ -1137,7 +1137,7 @@ const exports = struct {
         }.f);
     }
 
-    const String = enum(c_int) { name, help, value };
+    const String = enum(c_int) { name, help, value, language };
 
     export fn ghostty_accessibility_node_string(self: *Accessibility, ref: Ref, which: String, result: *?BSTR) i32 {
         const Context = struct { ref: Ref, which: String, result: *?BSTR };
@@ -1147,6 +1147,7 @@ const exports = struct {
                     .name => try a.tree.name(tmp, c.ref),
                     .help => try a.tree.help(tmp, c.ref),
                     .value => try a.tree.valueOf(tmp, c.ref),
+                    .language => try a.tree.language(c.ref),
                 });
                 return S_OK;
             }
@@ -1196,6 +1197,26 @@ const exports = struct {
             fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
                 for (try a.tree.selection(tmp, c.ref)) |selected| {
                     const hr = c.add(c.context, selected);
+                    if (hr < 0) return hr;
+                }
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Calls `add` with `context` for each element that a node controls, while
+    /// a lock is held.
+    export fn ghostty_accessibility_node_controls(
+        self: *Accessibility,
+        ref: Ref,
+        add: *const fn (*anyopaque, Ref) callconv(.c) i32,
+        context: *anyopaque,
+    ) i32 {
+        const Context = struct { ref: Ref, add: @TypeOf(add), context: *anyopaque };
+        return self.readNode(Context{ .ref = ref, .add = add, .context = context }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                for (try a.tree.controls(tmp, c.ref)) |controlled| {
+                    const hr = c.add(c.context, controlled);
                     if (hr < 0) return hr;
                 }
                 return S_OK;

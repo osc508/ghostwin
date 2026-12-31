@@ -49,10 +49,21 @@ using System; using System.Runtime.InteropServices;
     void _5(); void _6(); void _7(); void _8(); void _9(); void _10(); void _11(); void _12(); void _13(); void _14(); void _15(); void _16(); void _17(); void _18(); void _19(); void _20();
     IUiaCondition CreatePropertyCondition(int id, [MarshalAs(UnmanagedType.Struct)] object value);
 }
+[ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IUiaElements {
+    int Length { get; }
+    IUiaElement GetElement(int index);
+}
 public static class Uia {
     static readonly IUia client = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
     public static object Property(IntPtr window, int id, int property) {
         return client.ElementFromHandle(window).FindFirst(4, client.CreatePropertyCondition(30011, "osc508-" + id)).GetCurrentPropertyValue(property);
+    }
+    // The ids of the elements that a property refers to.
+    public static string Related(IntPtr window, int id, int property) {
+        var found = Property(window, id, property) as IUiaElements;
+        var ids = new System.Collections.Generic.List<string>();
+        for (int i = 0; found != null && i < found.Length; i++) ids.Add((string)found.GetElement(i).GetCurrentPropertyValue(30011));
+        return string.Join(" ", ids);
     }
 }
 "@
@@ -108,8 +119,8 @@ function Tree {
     $script:seq = 1
     $nodes = @(
         @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102 },
-        @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); bounds = 0, 0, 20, 1 },
-        @{ id = 3; role = 'listbox'; label = 'Fruit'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
+        @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); controls = @(3); bounds = 0, 0, 20, 1 },
+        @{ id = 3; role = 'listbox'; label = 'Fruit'; busy = $true; lang = 'fr'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
         @{ id = 9; role = 'spinbutton'; label = 'Hours'; num = 7; min = 0; max = 23; actions = @('increment', 'decrement') },
         @{ id = 5; role = 'switch'; label = 'Line numbers'; checked = $true; actions = @('click') },
@@ -220,6 +231,8 @@ try {
     Wait-For { (Asked) -match 'node=2:do=set_selection.*"focus":1' } 'a client can select text'
     (Pattern-Of $field 'Value').SetValue('blue')
     Wait-For { (Asked) -match 'node=2:do=set_value.*blue' } 'a client can set a value'
+    (Pattern-Of $field 'Value').SetValue('r' + [char]27 + '[Aed')
+    Wait-For { (Asked) -match 'node=2:do=set_value.*"r\[Aed"' } 'but no control characters'
     Write-Output 'PASS=clients can edit a field'
 
     $slider = Pattern-Of (Element-Of 4) 'RangeValue'
@@ -318,6 +331,14 @@ try {
         if (-not $english) { $word = $button }
         Assert-Equal "$((Element-Of $id).Current.LocalizedControlType); $([Uia]::Property($pane, $id, 30102))" "$word; " "element $id says what it opens"
     }
+
+    # What is busy, the language, which an option has from its list, and what a field controls.
+    $busy = if ($english) { 'busy' } else { '' }
+    Assert-Equal "$([Uia]::Property($pane, 3, 30026)); $([Uia]::Property($pane, 3, 30102))" "$busy; " 'a busy list says so'
+    Assert-Equal "$([Uia]::Property($pane, 7, 30026))" '' 'and nothing else does'
+    Assert-Equal "$([Uia]::Property($pane, 3, 30015)), $([Uia]::Property($pane, 11, 30015))" '1036, 1036' 'a list and its options are in French'
+    Assert-Equal ([Uia]::Related($pane, 2, 30104)) 'osc508-3' 'a field says which list it controls'
+    Assert-Equal ([Uia]::Related($pane, 7, 30104)) '' 'and a button controls nothing'
 
     # Closing, scrolling, and a program's own actions, which are buttons after what is in the element.
     Assert-True (-not (Has-Pattern (Element-Of 103) 'Window') -and -not (Has-Pattern (Element-Of 102) 'Scroll')) 'only what the program would do is offered'

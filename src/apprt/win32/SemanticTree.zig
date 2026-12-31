@@ -130,6 +130,7 @@ pub const Property = enum(i32) {
     name = 30005,
     is_enabled = 30010,
     help_text = 30013,
+    item_status = 30026,
     value = 30045,
     range_value = 30047,
     expand_state = 30070,
@@ -519,6 +520,7 @@ fn addChanges(
     // this one does not. It is not the full description as well, because JAWS
     // reads the whole field again whenever that changes.
     try addString(events, ref, .help_text, try helpText(tmp, before, was), try helpText(tmp, now, is));
+    try addString(events, ref, .item_status, busyWord(was), busyWord(is));
     const enabled = @intFromBool(!is.disabled);
     try addInteger(events, ref, .is_enabled, @intFromBool(!was.disabled), enabled);
     try addInteger(events, ref, .is_data_valid, @intFromBool(!was.invalid), @intFromBool(!is.invalid));
@@ -940,7 +942,8 @@ pub const Info = extern struct {
         dismissable: bool = false,
         scroll_up: bool = false,
         scroll_down: bool = false,
-        _: u7 = 0,
+        busy: bool = false,
+        _: u6 = 0,
     };
 };
 
@@ -995,6 +998,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .dismissable = can(node, accepts, "dismiss"),
             .scroll_up = can(node, accepts, "scroll_up"),
             .scroll_down = can(node, accepts, "scroll_down"),
+            .busy = node.busy,
         },
         .word = .of(node, named),
         .pos = count(node.pos),
@@ -1060,6 +1064,29 @@ pub fn help(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
     const view, const entry = try self.find(ref);
     if (ref.action != 0) return "";
     return helpText(tmp, view, entry.node);
+}
+
+/// The language that it says it is in, or that what it is in does. Empty if
+/// none of them say.
+pub fn language(self: *const SemanticTree, ref: Ref) error{Closed}![]const u8 {
+    if (ref.eql(.speaker)) return "";
+    const view, _ = try self.find(ref);
+    var id = ref.id;
+    while (view.nodes.getPtr(id)) |entry| : (id = entry.parent)
+        if (entry.node.lang) |lang| if (lang.len > 0) return lang;
+    return "";
+}
+
+/// The elements that it controls, such as the list of a search field. Clients
+/// are not told when these change: Narrator and NVDA would take that for new
+/// suggestions, which the program already says something about.
+pub fn controls(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const Ref {
+    if (ref.eql(.speaker)) return &.{};
+    const view, const entry = try self.find(ref);
+    if (ref.action != 0) return &.{};
+    var result: std.ArrayList(Ref) = .empty;
+    for (entry.node.controls) |id| try result.append(tmp, view.ref(id) orelse continue);
+    return result.items;
 }
 
 /// The nearest element around this one that selects among others.
@@ -1438,6 +1465,13 @@ const expand_leaf = 3;
 /// UI Automation's ExpandCollapseState.
 fn expandState(node: *const Node) i32 {
     return @intFromBool(node.expanded orelse return expand_leaf);
+}
+
+/// What UI Automation calls the status of an item. It has no property for
+/// something that is still loading or changing. accessibility.cpp leaves it
+/// out where Windows is not in English.
+fn busyWord(node: *const Node) []const u8 {
+    return if (node.busy) "busy" else "";
 }
 
 /// The label, what the nodes that label it say, or for things that are only
@@ -2323,6 +2357,35 @@ test "semantic tree: the root says whose interface it is" {
         try t.expectName(1, case[2]);
         try t.expectName(2, "Open");
     }
+}
+
+test "semantic tree: what is busy, what it controls and its language" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","lang":"sv","children":[2,3,5]},
+        \\{"id":2,"role":"combobox","label":"Find","value":"","controls":[3,9],"custom_actions":[{"id":1,"label":"Clear"}]},
+        \\{"id":3,"role":"list","label":"Results","busy":true,"children":[4]},
+        \\{"id":4,"role":"listitem","label":"Bonjour","lang":"fr"},
+        \\{"id":5,"role":"note","value":"Hallo","lang":"de"}]}
+    , .{}, "structure\n2 focus_changed");
+    try testing.expect((try t.infoOf(3)).flags.busy and !(try t.infoOf(2)).flags.busy);
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const field = t.ref(2);
+    try testing.expectEqualSlices(Ref, &.{t.ref(3)}, try t.tree.controls(arena.allocator(), field));
+    try testing.expectEqual(0, (try t.tree.controls(arena.allocator(), t.ref(3))).len);
+
+    // The text of the note is an element of its own.
+    for ([_]u32{ 1, 2, 3, 4, 5, groupTextId(5) }, [_][]const u8{ "sv", "sv", "sv", "fr", "de", "de" }) |id, lang|
+        try testing.expectEqualStrings(lang, try t.tree.language(t.ref(id)));
+    try testing.expectEqualStrings("sv", try t.tree.language((try t.tree.navigate(field, .first_child)).?));
+
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":3,"role":"list","label":"Results","children":[4]}]}
+    , .{}, "3 item_status 'busy' ''");
 }
 
 test "semantic tree: what can be scrolled and closed" {
