@@ -225,8 +225,7 @@ const View = struct {
     const Entry = struct {
         node: *const Node,
         type: ControlType,
-        /// 0 for a node that is not shown, because it or something around it
-        /// is hidden.
+        /// 0 until it is given one.
         instance: u32 = 0,
         /// 0 for the root.
         parent: u32 = 0,
@@ -251,7 +250,7 @@ const View = struct {
 };
 
 gpa: Allocator,
-/// Null without a tree, or when all of it is hidden.
+/// Null without a tree.
 view: ?View = null,
 next_instance: u32 = Ref.first_instance,
 /// Whether the speaker is needed, and so an element of the pane.
@@ -396,7 +395,7 @@ fn buildView(self: *SemanticTree, arena: ArenaAllocator, snapshot: ?Snapshot) Al
     try todo.append(alloc, tree.root);
     while (todo.pop()) |id| {
         const entry = view.nodes.getPtr(id) orelse continue;
-        if (entry.node.hidden or entry.instance != 0) continue;
+        if (entry.instance != 0) continue;
         entry.instance = instance: {
             if (self.view) |*old| if (old.nodes.getPtr(id)) |was| {
                 if (was.instance != 0 and was.type == entry.type and eql(was.node.role, entry.node.role))
@@ -567,16 +566,13 @@ fn updateShown(
     const tree = &view.snapshot.tree;
 
     // The focus is the focused node, or the item that a list which keeps the
-    // focus says is current. If it is hidden, it is the nearest node around
-    // it that is not.
-    var focus = if (view.get(tree.focus) != null) tree.focus else tree.root;
-    const usable = view.shown(focus);
-    while (!view.shown(focus)) focus = view.nodes.getPtr(focus).?.parent;
+    // focus says is current.
+    var focus = if (view.shown(tree.focus)) tree.focus else tree.root;
     const focused = view.get(focus).?;
-    const active: ?u32 = if (usable) active: {
+    const active: ?u32 = active: {
         const id = focused.active orelse break :active null;
         break :active if (view.shown(id)) id else null;
-    } else null;
+    };
     if (active) |id| if (!isTextField(focused)) {
         focus = id;
     };
@@ -1401,8 +1397,8 @@ fn helpText(tmp: Allocator, view: *const View, node: *const Node) Allocator.Erro
     return node.placeholder orelse "";
 }
 
-/// What nodes that another one refers to say. They may be hidden. Many nodes
-/// can refer to the same long texts, so there's a limit to what each copies.
+/// What nodes that another one refers to say. Many nodes can refer to the
+/// same long texts, so there's a limit to what each copies.
 fn textOfAll(tmp: Allocator, view: *const View, ids: []const u32) Allocator.Error![]const u8 {
     var all: std.ArrayList(u8) = .empty;
     for (ids) |id| {
@@ -2114,16 +2110,14 @@ test "semantic tree: an id that is used again is another element" {
     try testing.expectError(error.Closed, t.tree.nodeOf(old));
 }
 
-test "semantic tree: hidden nodes are left out, but can label others" {
+test "semantic tree: a node can label another" {
     var t: TestTree = .{};
     defer t.deinit();
     try t.expect(
-        \\{"full":true,"seq":1,"root":1,"focus":4,"name":"t","nodes":[
-        \\{"id":1,"role":"dialog","label":"Settings","children":[2,3,5]},
-        \\{"id":2,"role":"text","value":"Volume","hidden":true},
-        \\{"id":3,"role":"slider","labelled_by":[2],"num":5,"min":0,"max":10,"actions":["increment"]},
-        \\{"id":4,"role":"button","label":"Close"},
-        \\{"id":5,"role":"group","hidden":true,"children":[4]}]}
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"dialog","label":"Settings","children":[2,3]},
+        \\{"id":2,"role":"text","value":"Volume"},
+        \\{"id":3,"role":"slider","labelled_by":[2],"num":5,"min":0,"max":10,"actions":["increment"]}]}
     , .{},
         \\structure
         \\1 focus_changed
@@ -2132,10 +2126,10 @@ test "semantic tree: hidden nodes are left out, but can label others" {
     const root = t.ref(1);
     const slider = t.ref(3);
     try testing.expect((try t.tree.navigate(.pane, .last_child)).?.eql(root));
-    try testing.expect((try t.tree.navigate(root, .first_child)).?.eql(slider));
+    try testing.expect((try t.tree.navigate(root, .first_child)).?.eql(t.ref(2)));
     try testing.expect((try t.tree.navigate(root, .last_child)).?.eql(slider));
     try testing.expectEqual(null, try t.tree.navigate(slider, .next));
-    try testing.expectEqual(null, try t.tree.navigate(slider, .previous));
+    try testing.expect((try t.tree.navigate(slider, .previous)).?.eql(t.ref(2)));
     try testing.expect((try t.tree.navigate(slider, .parent)).?.eql(root));
     try testing.expect((try t.tree.navigate(root, .parent)).?.eql(.pane));
 
@@ -2279,13 +2273,13 @@ test "semantic tree: the headers of a cell" {
 test "semantic tree: tables that are not so simple" {
     var t: TestTree = .{};
     defer t.deinit();
-    // Two header rows and a hidden header, far above the rows that are there,
+    // Two header rows, one of them shorter, far above the rows that are there,
     // and a table in a cell.
     try t.expect(
         \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
         \\{"id":1,"role":"table","rows":50001,"children":[2,30]},{"id":2,"role":"rowgroup","children":[10,20]},
         \\{"id":10,"role":"row","children":[11,12]},{"id":11,"role":"columnheader"},{"id":12,"role":"columnheader"},
-        \\{"id":20,"role":"row","children":[21,22]},{"id":21,"role":"columnheader"},{"id":22,"role":"columnheader","hidden":true},
+        \\{"id":20,"role":"row","children":[21]},{"id":21,"role":"columnheader"},
         \\{"id":30,"role":"row","row":900,"children":[31,32]},{"id":31,"role":"cell"},{"id":32,"role":"cell","children":[40]},
         \\{"id":40,"role":"table","children":[41]},{"id":41,"role":"row","children":[42]},{"id":42,"role":"cell"}]}
     , .{}, "structure\n1 focus_changed");
