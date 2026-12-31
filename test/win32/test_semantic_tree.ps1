@@ -184,7 +184,7 @@ try {
     # The first request of a client makes the terminal ask for the tree.
     Wait-For { $null -ne (Element-Of 11) } "the program's tree"
     $root = $walker.GetFirstChild($automation::FromHandle($pane))
-    Assert-Equal $root.Current.Name 'Picker' 'the tree is under the pane'
+    Assert-Equal $root.Current.Name 'picker, Picker' 'the tree is under the pane, with the name of the program'
     $names = @(); $child = $walker.GetFirstChild($root)
     while ($child) { $names += $child.Current.ControlType.ProgrammaticName + ' ' + $child.Current.Name; $child = $walker.GetNextSibling($child) }
     Assert-Equal ($names -join ', ') 'ControlType.Edit Name, ControlType.List Fruit, ControlType.Slider Size, ControlType.Spinner Hours, ControlType.DataGrid People, ControlType.Button Line numbers, ControlType.Button Word wrap, ControlType.Button Bold, ControlType.Group Theme, ControlType.Text You can, ControlType.Hyperlink work offline, ControlType.Text in between., ControlType.Text Both versions stay., ControlType.Group Builds, ControlType.Button Loose, ControlType.Group Disk almost full, ControlType.Group Output, ControlType.Group , ControlType.Group Tip, ControlType.Group Chart, ControlType.Text make test' 'its elements are in order'

@@ -1052,9 +1052,7 @@ pub fn name(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
         const actions = view.customActions(ref.id);
         return actions[indexOfAction(actions, ref.action).?].label;
     }
-    const text = try nameOf(tmp, view, entry.node);
-    if (text.len > 0 or ref.id != view.snapshot.tree.root) return text;
-    return view.snapshot.tree.name;
+    return nameOf(tmp, view, entry.node);
 }
 
 pub fn help(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const u8 {
@@ -1445,6 +1443,18 @@ fn expandState(node: *const Node) i32 {
 /// The label, what the nodes that label it say, or for things that are only
 /// text, the text.
 fn nameOf(tmp: Allocator, view: *const View, node: *const Node) Allocator.Error![]const u8 {
+    const own = try ownNameOf(tmp, view, node);
+    if (node.id != view.snapshot.tree.root) return own;
+    // The root says whose interface this is, so that a program can't pass its
+    // own controls off as the terminal's.
+    const program = view.snapshot.tree.name;
+    if (own.len == 0 or eql(own, program)) return program;
+    if (program.len == 0) return own;
+    return std.fmt.allocPrint(tmp, "{s}, {s}", .{ program, own });
+}
+
+/// The same without the name of the program.
+fn ownNameOf(tmp: Allocator, view: *const View, node: *const Node) Allocator.Error![]const u8 {
     if (node.label) |label| return label;
     const names = try textOfAll(tmp, view, node.labelled_by);
     if (names.len > 0) return names;
@@ -2292,6 +2302,27 @@ test "semantic tree: custom actions are buttons" {
     try t.expect("", .{}, "structure");
     try testing.expectError(error.Closed, t.tree.nodeOf(discard));
     try testing.expectEqual(null, try t.tree.navigate(file, .first_child));
+}
+
+test "semantic tree: the root says whose interface it is" {
+    // The label, the name of the program, and what is heard.
+    for ([_][3][]const u8{
+        .{ "Files", "fm", "fm, Files" },
+        .{ "", "fm", "fm" },
+        .{ "fm", "fm", "fm" },
+        .{ "Files", "", "Files" },
+    }) |case| {
+        var t: TestTree = .{};
+        defer t.deinit();
+        var buf: [200]u8 = undefined;
+        try t.expect(try std.fmt.bufPrint(&buf,
+            \\{{"full":true,"seq":1,"root":1,"focus":2,"name":"{s}","nodes":[
+            \\{{"id":1,"role":"group","label":"{s}","children":[2]}},
+            \\{{"id":2,"role":"button","label":"Open"}}]}}
+        , .{ case[1], case[0] }), .{}, "structure\n2 focus_changed");
+        try t.expectName(1, case[2]);
+        try t.expectName(2, "Open");
+    }
 }
 
 test "semantic tree: what can be scrolled and closed" {
