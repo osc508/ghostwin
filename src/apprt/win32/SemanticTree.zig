@@ -899,10 +899,30 @@ pub const Word = enum(i32) {
     }
 };
 
+/// Which way it goes, with the numbers of UI Automation. What the program does
+/// not say is the usual way for the role, because UI Automation has tab controls
+/// and scroll bars always say theirs, and browsers do so for the others.
+pub const Orientation = enum(i32) {
+    none,
+    horizontal,
+    vertical,
+
+    fn of(node: *const Node) Orientation {
+        if (node.orientation) |v| return switch (v) {
+            .horizontal => .horizontal,
+            .vertical => .vertical,
+        };
+        if (isAny(node.role, &.{ "slider", "tablist", "toolbar", "menubar", "separator" })) return .horizontal;
+        if (isAny(node.role, &.{ "scrollbar", "listbox", "menu", "tree" })) return .vertical;
+        return .none;
+    }
+};
+
 pub const Info = extern struct {
     control_type: ControlType,
     flags: Flags,
     word: Word = .none,
+    orientation: Orientation = .none,
     pos: i32 = 0,
     size: i32 = 0,
     level: i32 = 0,
@@ -1002,6 +1022,7 @@ pub fn info(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, 
             .busy = node.busy,
         },
         .word = .of(node, named),
+        .orientation = .of(node),
         .pos = count(node.pos),
         .size = count(node.size),
         .level = count(node.level),
@@ -1898,6 +1919,25 @@ test "semantic tree: what an element opens" {
         try testing.expectEqual(word, found.word);
         try testing.expectEqual(expandable, found.flags.expandable);
     }
+}
+
+test "semantic tree: which way an element goes" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5,6,7,8,9]},
+        \\{"id":2,"role":"slider","label":"Volume","orientation":"vertical"},
+        \\{"id":3,"role":"slider","label":"Balance"},
+        \\{"id":4,"role":"tablist","orientation":"vertical"},
+        \\{"id":5,"role":"tablist"},
+        \\{"id":6,"role":"listbox","orientation":"horizontal"},
+        \\{"id":7,"role":"scrollbar"},
+        \\{"id":8,"role":"radiogroup"},
+        \\{"id":9,"role":"button","label":"Save","orientation":"vertical"}]}
+    , .{}, "structure\n2 focus_changed");
+    for ([_]Orientation{ .vertical, .horizontal, .vertical, .horizontal, .horizontal, .vertical, .none, .none }, 2..) |want, id|
+        try testing.expectEqual(want, (try t.infoOf(@intCast(id))).orientation);
 }
 
 test "semantic tree: what a program starts with is not announced" {

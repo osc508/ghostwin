@@ -69,6 +69,7 @@ struct NodeInfo {
     INT32 control_type;
     UINT32 flags;
     INT32 word;
+    INT32 orientation;
     INT32 pos, size, level, live, toggle_state, expand_state;
     double num, min, max, step;
     bool is(Flag flag) const { return flags & flag; }
@@ -817,6 +818,7 @@ public:
         case UIA_IsDataValidForFormPropertyId: set_bool(result, !info.is(NodeInfo::invalid)); break;
         case UIA_IsDialogPropertyId: set_bool(result, info.is(NodeInfo::dialog)); break;
         case UIA_LiveSettingPropertyId: set_int(result, info.live); break;
+        case UIA_OrientationPropertyId: if (info.orientation != OrientationType_None) set_int(result, info.orientation); break;
         case UIA_PositionInSetPropertyId: if (info.pos > 0) set_int(result, info.pos); break;
         case UIA_SizeOfSetPropertyId: if (info.size > 0) set_int(result, info.size); break;
         case UIA_LevelPropertyId: if (info.level > 0) set_int(result, info.level); break;

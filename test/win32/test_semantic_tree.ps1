@@ -124,7 +124,7 @@ $e = [string][char]27; $fruit = 'alpha', 'beta', 'gamma'; $script:at = 0; $scrip
 function Tree {
     $script:seq = 1
     $nodes = @(
-        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102 },
+        @{ id = 1; role = 'group'; label = 'Picker'; children = 2, 3, 4, 9, 20, 5, 6, 7, 8, 80, 84, 90, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 104, 105 },
         @{ id = 2; role = 'textbox'; label = 'Name'; description = 'Any name'; value = $script:name; sel = @{ anchor = 1; focus = 3 }; actions = @('set_value', 'set_selection'); controls = @(3); bounds = 0, 0, 20, 1 },
         @{ id = 3; role = 'listbox'; label = 'Fruit'; busy = $true; lang = 'fr'; children = 10, 11, 12; bounds = 0, 1, 20, 3 },
         @{ id = 4; role = 'slider'; label = 'Size'; num = 5; min = 0; max = 10; actions = @('increment', 'decrement'); bounds = 0, 4, 20, 1 },
@@ -141,6 +141,8 @@ function Tree {
         @{ id = 94; role = 'alert'; value = 'Disk almost full' }, @{ id = 95; role = 'log'; label = 'Output'; value = 'one' }, @{ id = 96; role = 'timer'; value = '1:00' },
         @{ id = 97; role = 'note'; label = 'Tip' }, @{ id = 98; role = 'figure'; label = 'Chart' }, @{ id = 99; role = 'code'; value = 'make test' },
         @{ id = 100; role = 'button'; label = 'Sort'; expanded = $false; has_popup = 'menu' }, @{ id = 101; role = 'button'; label = 'Rename'; has_popup = 'dialog' },
+        @{ id = 104; role = 'slider'; label = 'Volume'; num = 5; min = 0; max = 10; orientation = 'vertical' }, @{ id = 105; role = 'tablist'; label = 'Views'; orientation = 'vertical'; children = @(106) },
+        @{ id = 106; role = 'tab'; label = 'Code'; selected = $true; actions = @('click') },
         @{ id = 102; role = 'dialog'; label = 'Help'; children = @(103); actions = @('dismiss') },
         @{ id = 103; role = 'document'; label = 'Keys'; value = 'j is down'; actions = @('scroll_down'); custom_actions = @(@{ id = 7; label = 'Copy' }, @{ id = 9; label = 'Print' }) },
         @{ id = 60; role = 'radio'; label = 'Light'; checked = ($script:theme -eq 60); actions = @('click') },
@@ -336,6 +338,11 @@ try {
         $id, $word = $case
         if (-not $english) { $word = $button }
         Assert-Equal "$((Element-Of $id).Current.LocalizedControlType); $([Uia]::Property($pane, $id, 30102))" "$word; " "element $id says what it opens"
+    }
+
+    # Which way it goes, 1 for horizontal and 2 for vertical. Without the field it is the usual way for the role.
+    foreach ($case in @(104, 2), @(105, 2), @(4, 1), @(3, 2), @(8, 0), @(7, 0)) {
+        Assert-Equal "$([Uia]::Property($pane, $case[0], 30023))" "$($case[1])" "element $($case[0]) says which way it goes"
     }
 
     # What is busy, the language, which an option has from its list, and what a field controls.
