@@ -25,6 +25,7 @@ const terminal = @import("../../terminal/main.zig");
 const unicode = @import("../../unicode/main.zig");
 const CoreSurface = @import("../../Surface.zig");
 const SemanticTree = @import("SemanticTree.zig");
+const semantic_moves = @import("semantic_moves.zig");
 const accessibility_text = @import("accessibility_text.zig");
 const w32 = @import("win32.zig");
 
@@ -52,6 +53,9 @@ echo: accessibility_text.Echo = .{},
 /// When the user last pressed a key, and whether it moves through a list.
 key_at: u64 = 0,
 key_moves: bool = false,
+/// The last key that does something by itself, and when that was pressed.
+text_key: semantic_moves.Key = .moves,
+text_key_at: u64 = 0,
 /// When the next look at the program's tree is due.
 tree_due: ?u64 = null,
 
@@ -341,6 +345,36 @@ pub fn keyPressed(self: *Accessibility, vk: u16) void {
         w32.VK_UP, w32.VK_DOWN, w32.VK_PRIOR, w32.VK_NEXT => true,
         else => false,
     };
+    self.text_key = switch (vk) {
+        // These do nothing by themselves.
+        w32.VK_SHIFT,
+        w32.VK_LSHIFT,
+        w32.VK_RSHIFT,
+        w32.VK_CONTROL,
+        w32.VK_LCONTROL,
+        w32.VK_RCONTROL,
+        w32.VK_MENU,
+        w32.VK_LMENU,
+        w32.VK_RMENU,
+        w32.VK_LWIN,
+        w32.VK_RWIN,
+        w32.VK_CAPITAL,
+        => return,
+        w32.VK_UP,
+        w32.VK_DOWN,
+        w32.VK_LEFT,
+        w32.VK_RIGHT,
+        w32.VK_PRIOR,
+        w32.VK_NEXT,
+        w32.VK_HOME,
+        w32.VK_END,
+        // The caret can go back a character as this ends a mode.
+        w32.VK_ESCAPE,
+        => .moves,
+        w32.VK_RETURN, w32.VK_BACK, w32.VK_DELETE, w32.VK_TAB => .edits,
+        else => .other,
+    };
+    self.text_key_at = self.key_at;
 }
 
 /// The program's tree changed, or it has something to announce. Programs can
@@ -380,6 +414,8 @@ fn updateTree(self: *Accessibility, events: *SemanticTree.Events) !?u64 {
         defer self.info_mutex.unlock();
         input.key_at = self.key_at;
         input.key_moves = self.key_moves;
+        input.text_key = self.text_key;
+        input.text_key_at = self.text_key_at;
     }
     var arena: std.heap.ArenaAllocator = .init(alloc);
     {

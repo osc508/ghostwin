@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const osc508 = @import("../../terminal/main.zig").osc508;
 const CoreSurface = @import("../../Surface.zig");
+const semantic_moves = @import("semantic_moves.zig");
 const Snapshot = CoreSurface.SemanticTreeSnapshot;
 const Node = osc508.Node;
 
@@ -287,6 +288,11 @@ focus_name_pace: Pace = .{},
 /// The current item of a text field that keeps the focus, and what was said.
 active: ?Said = null,
 live: std.AutoHashMapUnmanaged(u32, Said) = .empty,
+/// The moves of the caret in the text with the focus.
+moves: semantic_moves.Watch = .{},
+/// The text that clients were last told about, while a key that is held down
+/// keeps its caret moving.
+held: ?HeldText = null,
 /// Until when only alerts are announced.
 quiet_until: u64 = 0,
 /// What waits to be announced, with the current item of a text field first.
@@ -311,6 +317,13 @@ const Said = struct {
     }
 };
 
+const HeldText = struct {
+    ref: Ref,
+    /// Owned.
+    value: ?[]const u8,
+    sel: @FieldType(osc508.Node, "sel"),
+};
+
 pub fn init(gpa: Allocator) SemanticTree {
     return .{ .gpa = gpa };
 }
@@ -319,6 +332,7 @@ pub fn deinit(self: *SemanticTree) void {
     if (self.view) |*view| view.arena.deinit();
     self.focus_name.deinit(self.gpa);
     self.live.deinit(self.gpa);
+    self.clearHeld();
     self.clearNews();
     self.news_item.deinit(self.gpa);
     self.news_answer.deinit(self.gpa);
@@ -335,6 +349,10 @@ pub const Input = struct {
     /// a list.
     key_at: u64 = 0,
     key_moves: bool = false,
+    /// The last key that does something by itself, unlike Shift, and when that
+    /// was.
+    text_key: semantic_moves.Key = .moves,
+    text_key_at: u64 = 0,
     pane_focused: bool = true,
     /// The pane got the focus since the last update, and clients were not
     /// told about it.
@@ -353,6 +371,8 @@ pub fn update(self: *SemanticTree, arena: ArenaAllocator, input: Input, events: 
     const view: ?*const View = if (self.view) |*v| v else null;
 
     if (try structureChanged(events.arena.allocator(), before, view)) try events.add(.structure_changed);
+    var wait: Wait = .{};
+    const moved_to = try self.followCaret(before, view, input, events, &wait);
     if (before != null and view != null) {
         for (view.?.order.items) |node| {
             const ref = view.?.ref(node.id).?;
@@ -369,11 +389,13 @@ pub fn update(self: *SemanticTree, arena: ArenaAllocator, input: Input, events: 
                 }
             }
             const arrives = input.pane_focused and eql(node.role, "option") and node.id == focusOf(view.?) and !ref.eql(self.focus);
+            try self.addTextChanges(events, ref, was, node, input.now);
             try addChanges(events, ref, before.?, was, view.?, node, .{ .described = described, .arrives = arrives });
         }
     }
+    // The text went, or has become something else.
+    if (self.held) |held| if (view == null or !held.ref.eql(view.?.ref(held.ref.id) orelse .pane)) self.clearHeld();
 
-    var wait: Wait = .{};
     if (view) |v| {
         try self.updateShown(before, v, input, events, &wait);
     } else {
@@ -384,6 +406,7 @@ pub fn update(self: *SemanticTree, arena: ArenaAllocator, input: Input, events: 
         if (!had_focus and input.pane_gained_focus and input.pane_focused)
             try events.add(.{ .plain = .{ .ref = .pane, .id = .focus_changed } });
     }
+    if (moved_to) |text| try self.addNews(text, false);
     for (input.announcements) |a| {
         // Programs also announce a new choice, as not every terminal reads it. That can come
         // just before the field changes too, as in ncurses.
@@ -394,6 +417,40 @@ pub fn update(self: *SemanticTree, arena: ArenaAllocator, input: Input, events: 
     }
     try self.announce(input, events, &wait);
     return wait.ms;
+}
+
+/// What is at the caret now, if a key such as j moved it there and it is time
+/// to say so.
+fn followCaret(
+    self: *SemanticTree,
+    before: ?*const View,
+    view: ?*const View,
+    input: Input,
+    events: *Events,
+    wait: *Wait,
+) Allocator.Error!?[]const u8 {
+    self.moves.pressed(input.text_key, input.text_key_at);
+    const node, const was = nodes: {
+        const a = before orelse break :nodes null;
+        const b = view orelse break :nodes null;
+        // Only while it keeps the focus. What a screen reader says about that
+        // has the line too.
+        const id = b.snapshot.tree.focus;
+        if (!input.pane_focused or id != self.focus.id or !self.focus.eql(b.ref(id) orelse .pane)) break :nodes null;
+        const was = a.get(id) orelse break :nodes null;
+        const node = b.get(id).?;
+        break :nodes if (hasText(was) and hasText(node)) .{ node, was } else null;
+    } orelse {
+        self.moves.clear();
+        return null;
+    };
+    try self.moves.changed(events.arena.allocator(), was, node, input.now);
+    const ms = self.moves.wait(input.now) orelse return null;
+    if (ms > 0) {
+        wait.atMost(ms);
+        return null;
+    }
+    return self.moves.take(node, input.now);
 }
 
 /// The shortest of the waits.
@@ -572,7 +629,39 @@ const Told = struct {
     arrives: bool = false,
 };
 
-/// What is different about a node, except for its name.
+/// What is different about the value of a node, or the caret in it. This waits
+/// while the caret keeps moving, and then goes from what was last told.
+fn addTextChanges(self: *SemanticTree, events: *Events, ref: Ref, was: *const Node, is: *const Node, now: u64) Allocator.Error!void {
+    const is_held = if (self.held) |held| held.ref.eql(ref) else false;
+    if (ref.eql(self.focus) and (self.moves.wait(now) orelse 0) > 0) {
+        if (is_held) return;
+        const value = if (was.value) |v| try self.gpa.dupe(u8, v) else null;
+        self.clearHeld();
+        self.held = .{ .ref = ref, .value = value, .sel = was.sel };
+        return;
+    }
+    const old = if (is_held) self.held.?.value else was.value;
+    const sel = if (is_held) self.held.?.sel else was.sel;
+    defer if (is_held) self.clearHeld();
+
+    // Not for a spin button's number, because Narrator would say it twice, for
+    // this and for the range value.
+    if (old != null and is.value != null) try addString(events, ref, .value, old.?, is.value.?);
+    if (!hasText(was) or !hasText(is)) return;
+    const edited = !std.mem.eql(u8, old orelse "", is.value orelse "");
+    if (edited) try events.add(.{ .plain = .{ .ref = ref, .id = .text_changed } });
+    if (edited or !std.meta.eql(sel, is.sel))
+        try events.add(.{ .plain = .{ .ref = ref, .id = .text_selection_changed } });
+}
+
+fn clearHeld(self: *SemanticTree) void {
+    const held = self.held orelse return;
+    if (held.value) |value| self.gpa.free(value);
+    self.held = null;
+}
+
+/// What is different about a node, except for its name, its value and the
+/// caret in it.
 fn addChanges(
     events: *Events,
     ref: Ref,
@@ -595,16 +684,6 @@ fn addChanges(
     // is told about this one.
     if (was.invalid != is.invalid and was.disabled == is.disabled)
         try events.add(.{ .integer = .{ .ref = ref, .property = .is_enabled, .old = enabled, .new = enabled } });
-    // Not for a spin button's number, because Narrator would say it twice, for
-    // this and for the range value.
-    if (was.value != null and is.value != null)
-        try addString(events, ref, .value, was.value.?, is.value.?);
-    if (hasText(was) and hasText(is)) {
-        const edited = !std.mem.eql(u8, was.value orelse "", is.value orelse "");
-        if (edited) try events.add(.{ .plain = .{ .ref = ref, .id = .text_changed } });
-        if (edited or !std.meta.eql(was.sel, is.sel))
-            try events.add(.{ .plain = .{ .ref = ref, .id = .text_selection_changed } });
-    }
     if (was.num != null and is.num != null and was.num.? != is.num.?)
         try events.add(.{ .number = .{ .ref = ref, .property = .range_value, .old = was.num.?, .new = is.num.? } });
     if (toggleState(was)) |a| if (toggleState(is)) |b| try addInteger(events, ref, .toggle_state, a, b);
@@ -1679,6 +1758,7 @@ const TestTree = struct {
     source: ?osc508.Tree = null,
     tree: SemanticTree = .init(testing.allocator),
     now: u64 = 10_000,
+    text_key_at: u64 = 0,
     accepts: osc508.Accepts = .{ .numeric = true, .text = true },
     wait: ?u64 = null,
 
@@ -1691,7 +1771,7 @@ const TestTree = struct {
         /// Milliseconds since the last update.
         after: u64 = 5000,
         /// The user pressed a key just before it.
-        key: enum { none, other, moves } = .none,
+        key: enum { none, other, moves, edits } = .none,
         focused: bool = true,
         gained_focus: bool = false,
         announcements: []const osc508.Announcement = &.{},
@@ -1719,6 +1799,7 @@ const TestTree = struct {
             .accepts = self.accepts,
             .grid = .{ .x = 0, .y = 0, .cell_width = 10, .cell_height = 20, .cursor_row = 9 },
         } else null;
+        if (options.key != .none) self.text_key_at = self.now;
         var events: Events = .init(testing.allocator);
         defer events.deinit();
         self.wait = try self.tree.update(arena, .{
@@ -1727,6 +1808,12 @@ const TestTree = struct {
             .now = self.now,
             .key_at = if (options.key == .none) 0 else self.now,
             .key_moves = options.key == .moves,
+            .text_key = switch (options.key) {
+                .none, .moves => .moves,
+                .edits => .edits,
+                .other => .other,
+            },
+            .text_key_at = if (options.key == .none) self.text_key_at else self.now,
             .pane_focused = options.focused,
             .pane_gained_focus = options.gained_focus,
         }, &events);
@@ -2823,4 +2910,106 @@ test "semantic tree: an element without bounds is shown where the one around it 
     try testing.expectEqual(null, try t.tree.highlight(alloc, t.ref(7)));
     // The pointer still finds the row.
     try testing.expect((try t.tree.at(alloc, 1, row.top)).?.eql(t.ref(3)));
+}
+
+test "semantic tree: keys such as j have the line said that they move to" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    const field = struct {
+        fn f(comptime seq: u32, comptime value: []const u8, comptime caret: u32) []const u8 {
+            return std.fmt.comptimePrint(
+                \\{{"seq":{d},"nodes":[{{"id":2,"role":"textbox","multiline":true,"value":"{s}","sel":{{"anchor":{d},"focus":{d}}}}}]}}
+            , .{ seq, value, caret, caret });
+        }
+    }.f;
+    const text = "one\\ntwo six\\n\\nfour\\n";
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2]},
+        \\{"id":2,"role":"textbox","multiline":true,"value":"one\ntwo six\n\nfour\n","sel":{"anchor":0,"focus":0}}]}
+    , .{}, "structure\n2 focus_changed");
+    try t.expect(field(2, text, 4), .{ .key = .other }, "2 text_selection_changed\n2 all 'two six'");
+    try testing.expectEqual(null, t.wait);
+    // On the same line, the word or the character.
+    try t.expect(field(3, text, 8), .{ .key = .other }, "2 text_selection_changed\n2 all 'six'");
+    try t.expect(field(4, text, 7), .{ .key = .other }, "2 text_selection_changed\n2 all 'space'");
+    try t.expect(field(5, text, 12), .{ .key = .other }, "2 text_selection_changed\n2 all 'blank'");
+    // A screen reader reads it by itself after an arrow key, and nobody
+    // pressed anything for the next one.
+    try t.expect(field(6, text, 13), .{ .key = .moves }, "2 text_selection_changed");
+    try t.expect(field(7, text, 0), .{}, "2 text_selection_changed");
+    // Typing
+    try t.expect(field(8, "xone\\ntwo six\\n\\nfour\\n", 1), .{ .key = .other },
+        \\2 value 'one
+        \\two six
+        \\
+        \\four
+        \\' 'xone
+        \\two six
+        \\
+        \\four
+        \\'
+        \\2 text_changed
+        \\2 text_selection_changed
+    );
+}
+
+test "semantic tree: while a key is held, only the first line and the last are told" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    const lines = struct {
+        /// Three lines from the one with this number, and the caret in one.
+        fn f(comptime seq: u32, comptime first: u32, comptime line: u32) []const u8 {
+            return std.fmt.comptimePrint(
+                \\{{"seq":{d},"nodes":[{{"id":2,"role":"textbox","multiline":true,"value":"l{d}\nl{d}\nl{d}\n","sel":{{"anchor":{d},"focus":{d}}}}}]}}
+            , .{ seq, first, first + 1, first + 2, line * 3, line * 3 });
+        }
+    }.f;
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3]},
+        \\{"id":2,"role":"textbox","multiline":true,"value":"l1\nl2\nl3\n","sel":{"anchor":0,"focus":0}},
+        \\{"id":3,"role":"button","label":"Save"}]}
+    , .{}, "structure\n2 focus_changed");
+    try t.expect(lines(2, 1, 1), .{ .key = .other }, "2 text_selection_changed\n2 all 'l2'");
+    try t.expect(lines(3, 1, 2), .{ .key = .other, .after = 30 }, "");
+    try testing.expectEqual(150, t.wait);
+    try t.expect(lines(4, 2, 2), .{ .key = .other, .after = 30 }, "");
+    try t.expect(lines(5, 3, 2), .{ .key = .other, .after = 30 }, "");
+    try t.expect("", .{ .after = 100 }, "");
+    try testing.expectEqual(50, t.wait);
+    try t.expect("", .{ .after = 50 },
+        \\2 value 'l1
+        \\l2
+        \\l3
+        \\' 'l3
+        \\l4
+        \\l5
+        \\'
+        \\2 text_changed
+        \\2 text_selection_changed
+        \\2 all 'l5'
+    );
+    try testing.expectEqual(null, t.wait);
+
+    // An arrow key ends the wait, and so does another focus.
+    try t.expect(lines(6, 4, 2), .{ .key = .other, .after = 30 }, "");
+    try t.expect(lines(7, 4, 1), .{ .key = .moves, .after = 30 },
+        \\2 value 'l3
+        \\l4
+        \\l5
+        \\' 'l4
+        \\l5
+        \\l6
+        \\'
+        \\2 text_changed
+        \\2 text_selection_changed
+    );
+    try t.expect(lines(8, 4, 2), .{ .key = .other }, "2 text_selection_changed\n2 all 'l6'");
+    try t.expect(
+        \\{"seq":9,"nodes":[{"id":2,"role":"textbox","multiline":true,"value":"l4\nl5\nl6\n","sel":{"anchor":0,"focus":0}}]}
+    , .{ .key = .other, .after = 30 }, "");
+    try t.expect(
+        \\{"seq":10,"focus":3}
+    , .{ .key = .other, .after = 30 }, "2 text_selection_changed\n3 focus_changed");
 }
