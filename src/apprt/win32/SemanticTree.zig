@@ -275,6 +275,10 @@ has_speaker: bool = false,
 /// in the pane does.
 focus: Ref = .pane,
 focus_gap: FocusGap = .{},
+/// When it got there.
+focus_at: u64 = 0,
+/// The choice that the user made in a field last, which a screen reader says by itself.
+choice: struct { hash: u64 = Said.no_text, at: u64 = 0 } = .{},
 /// Whether that is a menu item. The view may have lost it by the time it moves.
 focus_in_menu: bool = false,
 /// The name of it that clients know.
@@ -287,9 +291,14 @@ live: std.AutoHashMapUnmanaged(u32, Said) = .empty,
 quiet_until: u64 = 0,
 /// What waits to be announced, with the current item of a text field first.
 news_item: std.ArrayList(u8) = .empty,
+/// What a key changed about the focus that not every screen reader says by itself. Only the
+/// latest counts, such as the last of the lines that a held key scrolls by.
+news_answer: std.ArrayList(u8) = .empty,
 news: std.ArrayList([]const u8) = .empty,
 news_assertive: bool = false,
 news_pace: Pace = .{},
+/// What can be a choice whose field is yet to change waits until then.
+news_hold: u64 = 0,
 
 const Said = struct {
     id: u32,
@@ -312,6 +321,7 @@ pub fn deinit(self: *SemanticTree) void {
     self.live.deinit(self.gpa);
     self.clearNews();
     self.news_item.deinit(self.gpa);
+    self.news_answer.deinit(self.gpa);
     self.news.deinit(self.gpa);
     self.* = undefined;
 }
@@ -347,7 +357,19 @@ pub fn update(self: *SemanticTree, arena: ArenaAllocator, input: Input, events: 
         for (view.?.order.items) |node| {
             const ref = view.?.ref(node.id).?;
             if (!ref.eql(before.?.ref(node.id) orelse continue)) continue;
-            try addChanges(events, ref, before.?, before.?.get(node.id).?, view.?, node);
+            const was = before.?.get(node.id).?;
+            const answers = ref.eql(self.focus) and node.id == focusOf(view.?) and self.answersKey(input);
+            const described = answers and try isOnlyDescribed(events.arena.allocator(), before.?, was, view.?, node);
+            if (described) try self.setAnswer(try helpText(events.arena.allocator(), view.?, node));
+            if (answers and input.key_moves and eql(node.role, "combobox") and isTextField(node)) {
+                const value = node.value orelse "";
+                if (!eql(was.value orelse "", value)) {
+                    self.choice = .{ .hash = Said.hashOf(value), .at = input.now };
+                    self.dropNews(value);
+                }
+            }
+            const arrives = input.pane_focused and eql(node.role, "option") and node.id == focusOf(view.?) and !ref.eql(self.focus);
+            try addChanges(events, ref, before.?, was, view.?, node, .{ .described = described, .arrives = arrives });
         }
     }
 
@@ -362,7 +384,14 @@ pub fn update(self: *SemanticTree, arena: ArenaAllocator, input: Input, events: 
         if (!had_focus and input.pane_gained_focus and input.pane_focused)
             try events.add(.{ .plain = .{ .ref = .pane, .id = .focus_changed } });
     }
-    for (input.announcements) |a| try self.addNews(a.text, a.assertive);
+    for (input.announcements) |a| {
+        // Programs also announce a new choice, as not every terminal reads it. That can come
+        // just before the field changes too, as in ncurses.
+        const is_choice = input.now -| self.choice.at < 500 and Said.hashOf(a.text) == self.choice.hash;
+        if (is_choice) continue;
+        try self.addNews(a.text, a.assertive);
+        if (self.canChoose(input)) self.news_hold = input.now + 60;
+    }
     try self.announce(input, events, &wait);
     return wait.ms;
 }
@@ -507,6 +536,42 @@ fn structureChanged(tmp: Allocator, before: ?*const View, now: ?*const View) All
     return false;
 }
 
+/// Whether the user pressed a key since the focus came here, so that what
+/// changes now is likely to come of it.
+fn answersKey(self: *const SemanticTree, input: Input) bool {
+    return input.pane_focused and input.key_at > self.focus_at and input.now -| input.key_at < 1000;
+}
+
+/// Whether the user may have just made a choice in a combo box that can be typed in.
+fn canChoose(self: *const SemanticTree, input: Input) bool {
+    if (!input.key_moves or self.focus.id == 0 or !self.answersKey(input)) return false;
+    const view = if (self.view) |*view| view else return false;
+    const node = view.get(focusOf(view)).?;
+    return eql(node.role, "combobox") and isTextField(node);
+}
+
+/// Whether a node that the user isn't typing in has a new description and
+/// nothing else, such as "lines 2 to 9 of 59" after scrolling. NVDA listens for
+/// a new help text, but JAWS and Narrator do not, so it is announced.
+fn isOnlyDescribed(tmp: Allocator, before: *const View, was: *const Node, now: *const View, is: *const Node) Allocator.Error!bool {
+    if (isTextField(is) or is.sel != null or is.invalid or livenessOf(is) != .off) return false;
+    const text = try helpText(tmp, now, is);
+    return text.len > 0 and !eql(text, try helpText(tmp, before, was)) and
+        eql(try nameOf(tmp, before, was), try nameOf(tmp, now, is)) and
+        eql(was.value orelse "", is.value orelse "") and was.num == is.num and
+        std.meta.eql(was.checked, is.checked) and std.meta.eql(was.pressed, is.pressed) and
+        was.expanded == is.expanded and was.selected == is.selected;
+}
+
+/// What clients get to know in another way.
+const Told = struct {
+    /// The new description is announced.
+    described: bool = false,
+    /// It is an option that the focus moves to. A screen reader then says that it
+    /// is selected, and NVDA and Narrator can say all of it again for the event.
+    arrives: bool = false,
+};
+
 /// What is different about a node, except for its name.
 fn addChanges(
     events: *Events,
@@ -515,12 +580,13 @@ fn addChanges(
     was: *const Node,
     now: *const View,
     is: *const Node,
+    told: Told,
 ) Allocator.Error!void {
     const tmp = events.arena.allocator();
     // The description can be the text of another node, so it can change when
     // this one does not. It is not the full description as well, because JAWS
     // reads the whole field again whenever that changes.
-    try addString(events, ref, .help_text, try helpText(tmp, before, was), try helpText(tmp, now, is));
+    if (!told.described) try addString(events, ref, .help_text, try helpText(tmp, before, was), try helpText(tmp, now, is));
     try addString(events, ref, .item_status, busyWord(was), busyWord(is));
     const enabled = @intFromBool(!is.disabled);
     try addInteger(events, ref, .is_enabled, @intFromBool(!was.disabled), enabled);
@@ -548,7 +614,7 @@ fn addChanges(
     // A radio button that is no longer checked waits for addUnchecked.
     if ((selectionState(was) orelse false) != selected and (selected or !eql(is.role, "radio"))) {
         try addInteger(events, ref, .is_selected, @intFromBool(!selected), @intFromBool(selected));
-        if (selected) try events.add(.{ .plain = .{ .ref = ref, .id = .selected } });
+        if (selected and !told.arrives) try events.add(.{ .plain = .{ .ref = ref, .id = .selected } });
     }
 }
 
@@ -574,6 +640,16 @@ fn addInteger(events: *Events, ref: Ref, property: Property, old: i32, new: i32)
     try events.add(.{ .integer = .{ .ref = ref, .property = property, .old = old, .new = new } });
 }
 
+/// The focused node, or the item that a list which keeps the focus says is current.
+fn focusOf(view: *const View) u32 {
+    const tree = &view.snapshot.tree;
+    const focus = if (view.shown(tree.focus)) tree.focus else tree.root;
+    const node = view.get(focus).?;
+    if (isTextField(node)) return focus;
+    const active = node.active orelse return focus;
+    return if (view.shown(active)) active else focus;
+}
+
 /// The focus, names and live regions of a tree that is shown.
 fn updateShown(
     self: *SemanticTree,
@@ -586,16 +662,11 @@ fn updateShown(
     const tmp = events.arena.allocator();
     const tree = &view.snapshot.tree;
 
-    // The focus is the focused node, or the item that a list which keeps the
-    // focus says is current.
-    var focus = if (view.shown(tree.focus)) tree.focus else tree.root;
-    const focused = view.get(focus).?;
+    const focus = focusOf(view);
+    const focused = view.get(if (view.shown(tree.focus)) tree.focus else tree.root).?;
     const active: ?u32 = active: {
         const id = focused.active orelse break :active null;
         break :active if (view.shown(id)) id else null;
-    };
-    if (active) |id| if (!isTextField(focused)) {
-        focus = id;
     };
 
     // Ticking an item often changes a count too, and opening something a
@@ -685,6 +756,8 @@ fn setFocus(self: *SemanticTree, ref: Ref, input: Input, events: *Events) Alloca
     const leaves_menu = self.focus_in_menu;
     self.focus_in_menu = if (ref.id == 0) false else self.view.?.nodes.getPtr(ref.id).?.type == .menu_item;
     self.focus = ref;
+    self.focus_at = input.now;
+    self.news_answer.clearRetainingCapacity();
     self.focus_gap.moved(input.now, leaves_menu and !self.focus_in_menu);
     // Live regions are looked at again after the longer wait, so only what
     // they say by then is said.
@@ -703,6 +776,11 @@ fn setFocusName(self: *SemanticTree, text: []const u8) Allocator.Error!void {
     self.focus_name.appendSliceAssumeCapacity(text);
 }
 
+fn setAnswer(self: *SemanticTree, text: []const u8) Allocator.Error!void {
+    self.news_answer.clearRetainingCapacity();
+    try self.news_answer.appendSlice(self.gpa, text);
+}
+
 fn addNews(self: *SemanticTree, text: []const u8, assertive: bool) Allocator.Error!void {
     if (text.len == 0) return;
     const copy = try self.gpa.dupe(u8, text);
@@ -713,10 +791,20 @@ fn addNews(self: *SemanticTree, text: []const u8, assertive: bool) Allocator.Err
     self.news_assertive = self.news_assertive or assertive;
 }
 
+/// Leave out what has not been announced yet and is now said in another way.
+fn dropNews(self: *SemanticTree, text: []const u8) void {
+    var i: usize = 0;
+    while (i < self.news.items.len) {
+        if (eql(self.news.items[i], text)) self.gpa.free(self.news.orderedRemove(i)) else i += 1;
+    }
+    if (self.news.items.len == 0) self.news_assertive = false;
+}
+
 fn clearNews(self: *SemanticTree) void {
     for (self.news.items) |text| self.gpa.free(text);
     self.news.clearRetainingCapacity();
     self.news_item.clearRetainingCapacity();
+    self.news_answer.clearRetainingCapacity();
     self.news_assertive = false;
 }
 
@@ -724,23 +812,25 @@ fn clearNews(self: *SemanticTree) void {
 /// focus, or through the speaker.
 fn announce(self: *SemanticTree, input: Input, events: *Events, wait: *Wait) Allocator.Error!void {
     if (!input.pane_focused) self.clearNews();
-    if (self.news_item.items.len == 0 and self.news.items.len == 0) return;
+    if (self.news_item.items.len == 0 and self.news_answer.items.len == 0 and self.news.items.len == 0) return;
 
     // Everything goes in one notification, and not right after another. Of
     // several at the same moment, UI Automation only passes the first on to
     // clients that let it coalesce events, as NVDA does. What comes with a
     // new focus is held back too.
-    const ms = @max(self.news_pace.wait(input.now, input.now), self.focus_gap.wait(input.now));
+    const ms = @max(self.news_pace.wait(input.now, input.now), self.focus_gap.wait(input.now), self.news_hold -| input.now);
     if (ms > 0) return wait.atMost(ms);
     self.news_pace.said_at = input.now;
 
     // NVDA reads the line of a text field again after an arrow key, in case
     // the caret moved to another. When the key was for the list, this cuts
     // that short. After typing, it would cut off the echo of the key.
-    const interrupts = self.news_item.items.len > 0 and input.key_moves;
+    // A held key only leaves time for the last answer.
+    const interrupts = (self.news_item.items.len > 0 or self.news_answer.items.len > 0) and input.key_moves;
     var text: std.ArrayList(u8) = .empty;
     const tmp = events.arena.allocator();
     try text.appendSlice(tmp, self.news_item.items);
+    try appendPart(tmp, &text, self.news_answer.items, ", ");
     for (self.news.items) |news| try appendPart(tmp, &text, news, ", ");
 
     var ref = self.focus;
@@ -1724,7 +1814,6 @@ test "semantic tree: the focus is the current item of a list" {
     , .{ .key = .moves },
         \\3 is_selected 1 0
         \\4 is_selected 0 1
-        \\4 selected
         \\4 focus_changed
     );
     // The program ends.
@@ -1867,6 +1956,89 @@ test "semantic tree: a text field keeps the focus while the user moves through i
         \\2 text_selection_changed
         \\2 all 'beta'
     );
+}
+
+test "semantic tree: a new description answers a key" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3]},
+        \\{"id":2,"role":"group","label":"Log","description":"line 1"},
+        \\{"id":3,"role":"button","label":"Close"}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 2"}]}
+    , .{ .key = .moves }, "2 most_recent 'line 2'");
+    try t.expect(
+        \\{"seq":3,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 9"}]}
+    , .{ .key = .other }, "2 all 'line 9'");
+    // Of a held key, only the last one is said.
+    try t.expect(
+        \\{"seq":4,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 10"}]}
+    , .{ .key = .moves, .after = 30 }, "");
+    try t.expect(
+        \\{"seq":5,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 11"}]}
+    , .{ .key = .moves, .after = 30 }, "");
+    try t.expect("", .{ .key = .moves, .after = t.wait.? }, "2 most_recent 'line 11'");
+    // One that changes by itself is left to the screen reader, and so is one that comes with
+    // something else.
+    try t.expect(
+        \\{"seq":6,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 12"}]}
+    , .{}, "2 help_text 'line 11' 'line 12'");
+    try t.expect(
+        \\{"seq":7,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 13","num":5}]}
+    , .{ .key = .moves }, "2 help_text 'line 12' 'line 13'");
+    // The focus moves on in the same update.
+    try t.expect(
+        \\{"seq":8,"focus":3,"nodes":[{"id":2,"role":"group","label":"Log","description":"line 14","num":5}]}
+    , .{ .key = .moves },
+        \\2 help_text 'line 13' 'line 14'
+        \\3 focus_changed
+    );
+}
+
+test "semantic tree: a choice in a field is not said twice" {
+    var t: TestTree = .{};
+    defer t.deinit();
+    const green: []const osc508.Announcement = &.{.{ .text = "green", .assertive = false }};
+    try t.expect(
+        \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2]},
+        \\{"id":2,"role":"combobox","label":"Color","value":"red","sel":{"anchor":0,"focus":0}}]}
+    , .{},
+        \\structure
+        \\2 focus_changed
+    );
+    try t.expect(
+        \\{"seq":2,"nodes":[{"id":2,"role":"combobox","label":"Color","value":"green","sel":{"anchor":0,"focus":0}}]}
+    , .{ .key = .moves, .announcements = green },
+        \\2 value 'red' 'green'
+        \\2 text_changed
+        \\2 text_selection_changed
+    );
+    // It can come a little later. Much later, it's something else.
+    try t.expect("", .{ .after = 50, .announcements = green }, "");
+    try t.expect("", .{ .announcements = green }, "2 all 'green'");
+    // It can also come just before the new value.
+    const red: []const osc508.Announcement = &.{.{ .text = "red", .assertive = false }};
+    try t.expect("", .{ .key = .moves, .announcements = red }, "");
+    try testing.expect(t.wait.? <= 60);
+    try t.expect(
+        \\{"seq":3,"nodes":[{"id":2,"role":"combobox","label":"Color","value":"red","sel":{"anchor":0,"focus":0}}]}
+    , .{ .key = .moves, .after = 5 },
+        \\2 value 'green' 'red'
+        \\2 text_changed
+        \\2 text_selection_changed
+    );
+    try t.expect("", .{ .after = 60 }, "");
+    // Something else only waits for a moment.
+    const last: []const osc508.Announcement = &.{.{ .text = "last color", .assertive = false }};
+    try t.expect("", .{ .key = .moves, .announcements = last }, "");
+    try t.expect("", .{ .key = .moves, .after = t.wait.? }, "2 all 'last color'");
 }
 
 test "semantic tree: a switch is a button that says that it is a switch" {
