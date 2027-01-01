@@ -1078,13 +1078,15 @@ pub fn language(self: *const SemanticTree, ref: Ref) error{Closed}![]const u8 {
     return "";
 }
 
-/// The elements that it controls, such as the list of a search field. Clients
+/// The elements that it controls, such as the list of a search field. Only for
+/// fields: Narrator says "suggestions available" for anything that has these, so
+/// also for a splitter with the pane that it resizes. Clients
 /// are not told when these change: Narrator and NVDA would take that for new
 /// suggestions, which the program already says something about.
 pub fn controls(self: *const SemanticTree, tmp: Allocator, ref: Ref) error{ Closed, OutOfMemory }![]const Ref {
     if (ref.eql(.speaker)) return &.{};
     const view, const entry = try self.find(ref);
-    if (ref.action != 0) return &.{};
+    if (ref.action != 0 or !(isTextField(entry.node) or eql(entry.node.role, "combobox"))) return &.{};
     var result: std.ArrayList(Ref) = .empty;
     for (entry.node.controls) |id| try result.append(tmp, view.ref(id) orelse continue);
     return result.items;
@@ -2401,7 +2403,8 @@ test "semantic tree: what is busy, what it controls and its language" {
     defer t.deinit();
     try t.expect(
         \\{"full":true,"seq":1,"root":1,"focus":2,"name":"t","nodes":[
-        \\{"id":1,"role":"group","lang":"sv","children":[2,3,5]},
+        \\{"id":1,"role":"group","lang":"sv","children":[2,3,5,6]},
+        \\{"id":6,"role":"separator","label":"Results","num":40,"controls":[3]},
         \\{"id":2,"role":"combobox","label":"Find","value":"","controls":[3,9],"custom_actions":[{"id":1,"label":"Clear"}]},
         \\{"id":3,"role":"list","label":"Results","busy":true,"children":[4]},
         \\{"id":4,"role":"listitem","label":"Bonjour","lang":"fr"},
@@ -2414,6 +2417,8 @@ test "semantic tree: what is busy, what it controls and its language" {
     const field = t.ref(2);
     try testing.expectEqualSlices(Ref, &.{t.ref(3)}, try t.tree.controls(arena.allocator(), field));
     try testing.expectEqual(0, (try t.tree.controls(arena.allocator(), t.ref(3))).len);
+    // Narrator would say that the splitter has suggestions.
+    try testing.expectEqual(0, (try t.tree.controls(arena.allocator(), t.ref(6))).len);
 
     // The text of the note is an element of its own.
     for ([_]u32{ 1, 2, 3, 4, 5, groupTextId(5) }, [_][]const u8{ "sv", "sv", "sv", "fr", "de", "de" }) |id, lang|
