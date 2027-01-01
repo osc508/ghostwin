@@ -23,6 +23,12 @@ includes the underlying upstream commit when known.
 - The installer registers GhostWin with Windows as an application, so the Run
   dialog starts `ghostwin.exe` directly, also without the `PATH` entry.
 
+### Accessibility
+
+- Screen readers can read the interface of a program that describes it with
+  OSC 508: its lists, buttons, text fields and dialogs instead of the text on
+  the screen. NVDA also echoes typing in the text fields of these programs.
+
 ### Splits
 
 - Swap a pane with its neighbor from the keyboard (GhostWin only). Bind

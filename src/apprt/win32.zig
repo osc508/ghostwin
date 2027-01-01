@@ -30,6 +30,8 @@ test {
     _ = @import("win32/Updater.zig");
     _ = @import("win32/Accessibility.zig");
     _ = @import("win32/accessibility_text.zig");
+    _ = @import("win32/SemanticTree.zig");
+    _ = @import("win32/semantic_moves.zig");
     _ = @import("win32/product.zig");
     _ = @import("win32/launcher.zig");
     _ = @import("win32/win32.zig");

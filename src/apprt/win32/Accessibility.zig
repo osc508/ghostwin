@@ -1,30 +1,38 @@
 //! What UI Automation clients, such as screen readers, see of a terminal
 //! pane: the text of its viewport, the caret, the selection, and events for
 //! changes. The COM objects that serve it are in accessibility.cpp, the rules
-//! for text units and announcements in accessibility_text.zig.
+//! for text units and announcements in accessibility_text.zig. A program can
+//! also describe its interface as a tree (OSC 508), whose nodes are elements
+//! under the pane. What they say and do is in SemanticTree.zig.
 //!
 //! Client calls and events run on threads of UI Automation and the thread
 //! pool. The UI thread only publishes state here and never waits for a
 //! client. The provider can outlive its pane: `detach` cuts it off, and the
 //! last COM reference frees it.
 //!
-//! Lock order: `mutex`, the renderer state's mutex, `info_mutex`. The UI
+//! Lock order: `tree_mutex`, `mutex`, the renderer state's mutex, `info_mutex`. The UI
 //! thread can hold the renderer state's mutex when it publishes something, so
 //! it takes only `info_mutex`, except in `attach` and `detach`.
 const Accessibility = @This();
 
 const std = @import("std");
+const uucode = @import("uucode");
 const Allocator = std.mem.Allocator;
 const a11y = @import("../../a11y/main.zig");
 const global = @import("../../global.zig");
 const renderer = @import("../../renderer.zig");
 const terminal = @import("../../terminal/main.zig");
+const unicode = @import("../../unicode/main.zig");
+const CoreSurface = @import("../../Surface.zig");
+const SemanticTree = @import("SemanticTree.zig");
+const semantic_moves = @import("semantic_moves.zig");
 const accessibility_text = @import("accessibility_text.zig");
 const w32 = @import("win32.zig");
 
 const Range = accessibility_text.Range;
 const Text = accessibility_text.Text;
 const Unit = accessibility_text.Unit;
+const Ref = SemanticTree.Ref;
 
 const log = std.log.scoped(.win32_accessibility);
 
@@ -42,6 +50,14 @@ info_mutex: Lock = .{},
 geometry: Geometry,
 title: std.ArrayList(u16) = .empty,
 echo: accessibility_text.Echo = .{},
+/// When the user last pressed a key, and whether it moves through a list.
+key_at: u64 = 0,
+key_moves: bool = false,
+/// The last key that does something by itself, and when that was pressed.
+text_key: semantic_moves.Key = .moves,
+text_key_at: u64 = 0,
+/// When the next look at the program's tree is due.
+tree_due: ?u64 = null,
 
 focused: std.atomic.Value(bool) = .init(false),
 /// The renderer draws no frames of a hidden pane, so each read of one takes
@@ -67,6 +83,23 @@ scratch: Screen = .{},
 announced: ?Announced = null,
 /// The ranges that clients hold, which follow their text.
 ranges: Position = .{},
+/// Null when `renderer_state` is.
+core: ?*CoreSurface = null,
+/// The core was told that a client wants trees.
+tree_wanted: bool = false,
+tree: SemanticTree = .init(alloc),
+/// The text of a node, for the request that is running.
+node_text: NodeText = .{},
+
+/// Held while a tree is compared with the last one and its events go out, so
+/// that they stay in order. Only the thread pool takes it.
+tree_mutex: Lock = .{},
+/// The pane has a tree, so changes of the focus are told with it.
+has_tree: std.atomic.Value(bool) = .init(false),
+/// Whether the focus is on a text field of the program.
+in_text_field: std.atomic.Value(bool) = .init(false),
+/// The pane got the focus while it had a tree.
+gained_focus: std.atomic.Value(bool) = .init(false),
 
 /// Where the terminal is, in client pixels. From the last frame drawn.
 pub const Geometry = struct {
@@ -162,6 +195,38 @@ const Screen = struct {
     }
 };
 
+/// The value of a text field or document in the program's tree.
+const NodeText = struct {
+    cps: std.ArrayList(u21) = .empty,
+    widths: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *NodeText) void {
+        self.cps.deinit(alloc);
+        self.widths.deinit(alloc);
+    }
+
+    fn set(self: *NodeText, value: []const u8) Allocator.Error!Text {
+        self.cps.clearRetainingCapacity();
+        self.widths.clearRetainingCapacity();
+        try self.cps.ensureTotalCapacity(alloc, value.len);
+        try self.widths.ensureTotalCapacity(alloc, value.len);
+        var state: uucode.grapheme.BreakState = .default;
+        var previous: ?uucode.types.GraphemeBreakNoControl = null;
+        // The tree has only valid UTF-8.
+        var it: std.unicode.Utf8Iterator = .{ .bytes = value, .i = 0 };
+        while (it.nextCodepoint()) |cp| {
+            const class = unicode.table.get(cp).grapheme_break;
+            const starts = if (previous) |p| unicode.graphemeBreak(p, class, &state) else true;
+            self.cps.appendAssumeCapacity(cp);
+            // Only whether a codepoint has a width matters here: none for one
+            // that belongs to the character before it.
+            self.widths.appendAssumeCapacity(@intFromBool(starts));
+            previous = class;
+        }
+        return .{ .cps = self.cps.items, .widths = self.widths.items };
+    }
+};
+
 const Announced = struct {
     text: std.ArrayList(u8) = .empty,
     cps: std.ArrayList(u21) = .empty,
@@ -205,10 +270,15 @@ pub fn create(hwnd: w32.HWND, title: ?[]const u8, geometry: Geometry, focused: b
 }
 
 /// Let clients read the terminal, once it is initialized.
-pub fn attach(self: *Accessibility, state: *renderer.State) void {
-    self.mutex.lock();
-    defer self.mutex.unlock();
-    self.renderer_state = state;
+pub fn attach(self: *Accessibility, core: *CoreSurface) void {
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.renderer_state = &core.renderer_state;
+        self.core = core;
+    }
+    // Ask programs for their trees, now that something reads the pane.
+    self.treeChanged();
 }
 
 /// Stop using the terminal. Must run before it is freed. The renderer thread
@@ -218,6 +288,7 @@ pub fn detach(self: *Accessibility) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.renderer_state = null;
+        self.core = null;
         self.closed = true;
     }
     self.focused.store(false, .release);
@@ -258,7 +329,105 @@ pub fn setVisible(self: *Accessibility, visible: bool) void {
 
 pub fn setFocused(self: *Accessibility, focused: bool) void {
     self.focused.store(focused, .release);
-    if (focused) ghostty_accessibility_provider_focus_changed(self.provider);
+    if (self.has_tree.load(.acquire)) {
+        // The focus is on a node in the pane.
+        if (focused) self.gained_focus.store(true, .release);
+        self.treeChanged();
+    } else if (focused) ghostty_accessibility_provider_focus_changed(self.provider);
+}
+
+/// Note a key press, since what a program says after one answers it.
+pub fn keyPressed(self: *Accessibility, vk: u16) void {
+    self.info_mutex.lock();
+    defer self.info_mutex.unlock();
+    self.key_at = w32.GetTickCount64();
+    self.key_moves = switch (vk) {
+        w32.VK_UP, w32.VK_DOWN, w32.VK_PRIOR, w32.VK_NEXT => true,
+        else => false,
+    };
+    self.text_key = switch (vk) {
+        // These do nothing by themselves.
+        w32.VK_SHIFT,
+        w32.VK_LSHIFT,
+        w32.VK_RSHIFT,
+        w32.VK_CONTROL,
+        w32.VK_LCONTROL,
+        w32.VK_RCONTROL,
+        w32.VK_MENU,
+        w32.VK_LMENU,
+        w32.VK_RMENU,
+        w32.VK_LWIN,
+        w32.VK_RWIN,
+        w32.VK_CAPITAL,
+        => return,
+        w32.VK_UP,
+        w32.VK_DOWN,
+        w32.VK_LEFT,
+        w32.VK_RIGHT,
+        w32.VK_PRIOR,
+        w32.VK_NEXT,
+        w32.VK_HOME,
+        w32.VK_END,
+        // The caret can go back a character as this ends a mode.
+        w32.VK_ESCAPE,
+        => .moves,
+        w32.VK_RETURN, w32.VK_BACK, w32.VK_DELETE, w32.VK_TAB => .edits,
+        else => .other,
+    };
+    self.text_key_at = self.key_at;
+}
+
+/// The program's tree changed, or it has something to announce. Programs can
+/// send updates far more often than anyone can listen, so all that come
+/// before the thread pool gets to it cost one look.
+pub fn treeChanged(self: *Accessibility) void {
+    self.scheduleTree(0);
+}
+
+fn scheduleTree(self: *Accessibility, delay_ms: u64) void {
+    self.info_mutex.lock();
+    defer self.info_mutex.unlock();
+    const due = w32.GetTickCount64() + delay_ms;
+    if (self.tree_due) |sooner| if (sooner <= due) return;
+    self.tree_due = due;
+    ghostty_accessibility_provider_schedule_tree(self.provider, @intCast(delay_ms));
+}
+
+/// Bring the tree up to date and add what clients should know to `events`.
+/// Returns when to look again, if ever.
+fn updateTree(self: *Accessibility, events: *SemanticTree.Events) !?u64 {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    const core = self.core orelse return null;
+    if (!self.tree_wanted) {
+        try core.setSemanticTreeWanted(true);
+        self.tree_wanted = true;
+    }
+
+    var input: SemanticTree.Input = .{
+        .now = w32.GetTickCount64(),
+        .pane_focused = self.focused.load(.acquire),
+        .pane_gained_focus = self.gained_focus.swap(false, .acq_rel),
+    };
+    {
+        self.info_mutex.lock();
+        defer self.info_mutex.unlock();
+        input.key_at = self.key_at;
+        input.key_moves = self.key_moves;
+        input.text_key = self.text_key;
+        input.text_key_at = self.text_key_at;
+    }
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    {
+        errdefer arena.deinit();
+        input.snapshot = try core.semanticTreeSnapshot(arena.allocator());
+        input.announcements = try core.takeSemanticTreeAnnouncements(events.arena.allocator());
+    }
+    defer {
+        self.has_tree.store(self.tree.view != null, .release);
+        self.in_text_field.store(self.tree.focusTakesTyping(), .release);
+    }
+    return try self.tree.update(arena, input, events);
 }
 
 /// Note text that the user typed (see `accessibility_text.Echo`).
@@ -266,6 +435,22 @@ pub fn typed(self: *Accessibility, utf16: []const u16) void {
     self.info_mutex.lock();
     defer self.info_mutex.unlock();
     self.echo.typed(utf16, w32.GetTickCount64());
+}
+
+/// The lParam of the WM_CHAR messages of `showTyping`. A real one has a repeat
+/// count in the low word, which is never zero.
+pub const typing_lparam: isize = 0x0508_0000;
+
+/// Post the text of a key-down as WM_CHAR messages, which the pane ignores.
+/// NVDA echoes typing by watching for them, and there are none because the
+/// pane translates its keys itself. Only for text fields of a program with a
+/// tree: those say when they hold a password, and a prompt does not.
+pub fn showTyping(self: *Accessibility, hwnd: w32.HWND, utf16: []const u16) void {
+    if (!self.in_text_field.load(.acquire)) return;
+    for (utf16) |unit| {
+        if (unit < 0x20 or unit == 0x7F) continue;
+        _ = w32.PostMessageW(hwnd, w32.WM_CHAR, unit, typing_lparam);
+    }
 }
 
 /// Called on the renderer thread after each frame.
@@ -306,6 +491,7 @@ fn refresh(self: *Accessibility) Error!void {
         const change: accessibility_text.Change = .init(old, new);
         var next = self.ranges.next;
         while (next) |range| : (next = range.next) {
+            if (range.ref.id != 0) continue;
             range.start = change.apply(range.start);
             range.end = @max(range.start, change.apply(range.end));
         }
@@ -317,6 +503,8 @@ const Changes = struct {
     text: bool = false,
     caret: bool = false,
     output: ?BSTR = null,
+    /// Look again after this time, because something may be held back.
+    again_ms: ?u64 = null,
 };
 
 /// What changed since the last call. The first call only notes the screen.
@@ -324,7 +512,17 @@ fn takeChanges(self: *Accessibility) Error!Changes {
     self.mutex.lock();
     defer self.mutex.unlock();
     try self.refresh();
+    // After the refresh, so that a program which asked before it drew is not
+    // read out.
+    return self.changesOf(if (self.core) |core| core.semanticTreeText() else .told);
+}
 
+fn changesOf(self: *Accessibility, text: CoreSurface.SemanticTreeText) Error!Changes {
+    // Programs draw before they send their first tree, so without this a
+    // client would start on the text. What it misses is one change later on,
+    // if no tree comes.
+    if (text == .held and self.announced != null) return .{ .again_ms = text.held };
+    const quiet = text == .replaced;
     const screen = &self.current;
     const announced = if (self.announced) |*v| v else {
         self.announced = .{};
@@ -343,13 +541,13 @@ fn takeChanges(self: *Accessibility) Error!Changes {
             change.apply(announced.selection.end) != selection.end,
     };
     // Output of other panes would interrupt the one being read.
-    if (changes.text and self.focused.load(.acquire) and
+    if (!quiet and changes.text and self.focused.load(.acquire) and
         !screen.view.scrolled_back and std.meta.eql(announced.view, screen.view))
         changes.output = try self.newOutput(announced.cps.items);
     errdefer SysFreeString(changes.output);
     if (changes.text or changes.caret or !std.meta.eql(announced.view, screen.view))
         try announced.set(screen);
-    return changes;
+    return if (quiet) .{} else changes;
 }
 
 fn newOutput(self: *Accessibility, old: []const u21) Allocator.Error!?BSTR {
@@ -370,6 +568,17 @@ fn stopAnnouncing(self: *Accessibility) void {
     defer self.mutex.unlock();
     if (self.announced) |*announced| announced.deinit();
     self.announced = null;
+}
+
+/// The text that a range is part of. The range is cut to it, because a
+/// program can have changed the text of a node.
+fn textOf(self: *Accessibility, range: *Position) Error!Text {
+    if (range.ref.id == 0) return self.current.text();
+    const node = try self.tree.nodeOf(range.ref);
+    const text = try self.node_text.set(node.value orelse "");
+    range.start = @min(range.start, text.cps.len);
+    range.end = std.math.clamp(range.end, range.start, text.cps.len);
+    return text;
 }
 
 /// Run `body` on an up-to-date screen and return an HRESULT for it.
@@ -463,6 +672,8 @@ fn foldCase(cp: u21) u21 {
 const Position = extern struct {
     start: usize = 0,
     end: usize = 0,
+    /// The node whose text it is, or the pane.
+    ref: Ref = .pane,
     previous: ?*Position = null,
     next: ?*Position = null,
 
@@ -492,7 +703,7 @@ const Position = extern struct {
 };
 
 fn insertRange(self: *Accessibility, range: *Position, value: Range) void {
-    range.* = .{ .start = value.start, .end = value.end, .previous = &self.ranges, .next = self.ranges.next };
+    range.* = .{ .start = value.start, .end = value.end, .ref = range.ref, .previous = &self.ranges, .next = self.ranges.next };
     if (self.ranges.next) |next| next.previous = range;
     self.ranges.next = range;
 }
@@ -513,6 +724,8 @@ const Lock = struct {
 
 const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
+const E_INVALIDARG: i32 = @bitCast(@as(u32, 0x80070057));
+const UIA_E_NOTSUPPORTED: i32 = @bitCast(@as(u32, 0x80040204));
 const E_OUTOFMEMORY: i32 = @bitCast(@as(u32, 0x8007000E));
 const UIA_E_ELEMENTNOTAVAILABLE: i32 = @bitCast(@as(u32, 0x80040201));
 
@@ -537,10 +750,17 @@ extern fn ghostty_accessibility_provider_release(*Provider) void;
 extern fn ghostty_accessibility_provider_return(*Provider, w32.HWND, usize, isize) isize;
 extern fn ghostty_accessibility_window_destroyed(w32.HWND) void;
 extern fn ghostty_accessibility_provider_schedule_check(*Provider, u32) void;
+extern fn ghostty_accessibility_provider_schedule_tree(*Provider, u32) void;
 extern fn ghostty_accessibility_provider_focus_changed(*Provider) void;
 extern fn ghostty_accessibility_provider_disconnect(*Provider) void;
 extern fn ghostty_accessibility_provider_raise(*Provider, text: i32, caret: i32, output: ?BSTR) void;
 extern fn ghostty_accessibility_clients_listening() i32;
+extern fn ghostty_accessibility_node_raise(*Provider, Ref, i32) void;
+extern fn ghostty_accessibility_node_raise_string(*Provider, Ref, i32, old: ?BSTR, new: ?BSTR) void;
+extern fn ghostty_accessibility_node_raise_integer(*Provider, Ref, i32, old: i32, new: i32, boolean: i32) void;
+extern fn ghostty_accessibility_node_raise_number(*Provider, Ref, i32, old: f64, new: f64) void;
+extern fn ghostty_accessibility_node_notify(*Provider, Ref, processing: c_int, text: ?BSTR) void;
+extern fn ghostty_accessibility_raise_structure_changed(*Provider) void;
 
 comptime {
     // Referenced only from accessibility.cpp.
@@ -552,6 +772,8 @@ const exports = struct {
         self.current.deinit();
         self.scratch.deinit();
         if (self.announced) |*announced| announced.deinit();
+        self.tree.deinit();
+        self.node_text.deinit();
         self.title.deinit(alloc);
         self.echo.clear();
         alloc.destroy(self);
@@ -568,6 +790,9 @@ const exports = struct {
             self.stopAnnouncing();
         } else if (self.takeChanges()) |changes| {
             defer SysFreeString(changes.output);
+            // A little later, so that the wait is over by then. A frame in the
+            // meantime brings the check forward.
+            if (changes.again_ms) |ms| ghostty_accessibility_provider_schedule_check(self.provider, @intCast(ms + 20));
             ghostty_accessibility_provider_raise(
                 self.provider,
                 @intFromBool(changes.text),
@@ -603,6 +828,18 @@ const exports = struct {
         return self.read(Context{ .range = range, .kind = kind }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
                 const screen = &a.current;
+                if (c.range.ref.id != 0) {
+                    const len = (try a.textOf(c.range)).cps.len;
+                    const sel = (try a.tree.nodeOf(c.range.ref)).sel;
+                    const anchor = @min(if (sel) |v| v.anchor else 0, len);
+                    const focus = @min(if (sel) |v| v.focus else 0, len);
+                    a.insertRange(c.range, switch (c.kind) {
+                        .document => .{ .start = 0, .end = len },
+                        .selection => .{ .start = @min(anchor, focus), .end = @max(anchor, focus) },
+                        .caret => .{ .start = focus, .end = focus },
+                    });
+                    return S_OK;
+                }
                 a.insertRange(c.range, switch (c.kind) {
                     .document => .{ .start = 0, .end = screen.cps.items.len },
                     .selection => screen.selectionOrCaret(),
@@ -623,7 +860,9 @@ const exports = struct {
             .y = y - @as(f64, @floatFromInt(origin.y)),
         }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
-                const pos = a.positionAt(c.x, c.y);
+                // The bounds of a field can include a prompt, so there is no
+                // telling which of its characters this is.
+                const pos = if (c.range.ref.id != 0) 0 else a.positionAt(c.x, c.y);
                 a.insertRange(c.range, .{ .start = pos, .end = pos });
                 return S_OK;
             }
@@ -633,6 +872,7 @@ const exports = struct {
     export fn ghostty_accessibility_range_clone(self: *Accessibility, range: *Position, from: *const Position) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        range.ref = from.ref;
         self.insertRange(range, from.range());
     }
 
@@ -655,6 +895,7 @@ const exports = struct {
     ) i32 {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (!a.ref.eql(b.ref)) return E_INVALIDARG;
         result.* = switch (std.math.order(a.endpoint(a_end), b.endpoint(b_end))) {
             .lt => -1,
             .eq => 0,
@@ -667,7 +908,8 @@ const exports = struct {
         const Context = struct { range: *Position, unit: Unit };
         return self.read(Context{ .range = range, .unit = unit }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
-                c.range.set(a.current.text().enclosing(c.range.start, c.unit));
+                const text = try a.textOf(c.range);
+                c.range.set(text.enclosing(c.range.start, c.unit));
                 return S_OK;
             }
         }.f);
@@ -685,7 +927,7 @@ const exports = struct {
         const Context = struct { range: *Position, unit: Unit, count: c_int, moved: *c_int };
         return self.read(Context{ .range = range, .unit = unit, .count = count, .moved = moved }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
-                const text = a.current.text();
+                const text = try a.textOf(c.range);
                 const empty = c.range.start == c.range.end;
                 const from = if (empty) c.range.start else text.enclosing(c.range.start, c.unit).start;
                 const to = text.moveUnit(from, c.unit, c.count);
@@ -717,7 +959,8 @@ const exports = struct {
             .moved = moved,
         }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
-                const to = a.current.text().moveEndpoint(c.range.endpoint(c.end), c.unit, c.count);
+                const text = try a.textOf(c.range);
+                const to = text.moveEndpoint(c.range.endpoint(c.end), c.unit, c.count);
                 c.moved.* = to.count;
                 c.range.setEndpoint(c.end, to.pos);
                 return S_OK;
@@ -734,6 +977,7 @@ const exports = struct {
     ) i32 {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (!range.ref.eql(from.ref)) return E_INVALIDARG;
         range.setEndpoint(end, from.endpoint(from_end));
         return S_OK;
     }
@@ -741,15 +985,16 @@ const exports = struct {
     /// `max` is in UTF-16 units, and -1 for all of the text.
     export fn ghostty_accessibility_range_text(
         self: *Accessibility,
-        range: *const Position,
+        range: *Position,
         max: c_int,
         result: *?BSTR,
     ) i32 {
-        const Context = struct { range: *const Position, max: c_int, result: *?BSTR };
+        const Context = struct { range: *Position, max: c_int, result: *?BSTR };
         return self.read(Context{ .range = range, .max = max, .result = result }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
+                const text = try a.textOf(c.range);
                 c.result.* = try toBstr(
-                    a.current.cps.items[c.range.start..c.range.end],
+                    text.cps[c.range.start..c.range.end],
                     if (c.max < 0) null else @intCast(c.max),
                 );
                 return S_OK;
@@ -760,7 +1005,7 @@ const exports = struct {
     /// Returns S_FALSE, and does not set `found`, without a match.
     export fn ghostty_accessibility_range_find(
         self: *Accessibility,
-        range: *const Position,
+        range: *Position,
         utf16: [*]const u16,
         len: usize,
         backward: i32,
@@ -774,20 +1019,22 @@ const exports = struct {
         // The terminal text has no unpaired surrogates to find.
         while (it.nextCodepoint() catch return S_FALSE) |cp| : (needle_len += 1) needle[needle_len] = cp;
 
-        const Context = struct { range: Range, needle: []const u21, backward: bool, ignore_case: bool, found: *Position };
+        const Context = struct { range: *Position, needle: []const u21, backward: bool, ignore_case: bool, found: *Position };
         return self.read(Context{
-            .range = range.range(),
+            .range = range,
             .needle = needle[0..needle_len],
             .backward = backward != 0,
             .ignore_case = ignore_case != 0,
             .found = found,
         }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
-                const text = a.current.text();
+                const text = try a.textOf(c.range);
+                const range_ = c.range.range();
                 const match = (if (c.ignore_case)
-                    text.find(c.range, c.needle, c.backward, foldCase)
+                    text.find(range_, c.needle, c.backward, foldCase)
                 else
-                    text.find(c.range, c.needle, c.backward, null)) orelse return S_FALSE;
+                    text.find(range_, c.needle, c.backward, null)) orelse return S_FALSE;
+                c.found.ref = c.range.ref;
                 a.insertRange(c.found, match);
                 return S_OK;
             }
@@ -802,15 +1049,21 @@ const exports = struct {
     ) i32 {
         var origin: w32.POINT = .{ .x = 0, .y = 0 };
         if (w32.ClientToScreen(self.hwnd, &origin) == 0) return UIA_E_ELEMENTNOTAVAILABLE;
-        const Context = struct { range: *const Position, origin: w32.POINT, result: *?*SAFEARRAY };
-        return self.read(Context{ .range = range, .origin = origin, .result = result }, struct {
+        var client: w32.RECT = undefined;
+        if (w32.GetClientRect(self.hwnd, &client) == 0) return UIA_E_ELEMENTNOTAVAILABLE;
+        const Context = struct { range: *const Position, origin: w32.POINT, client: w32.RECT, result: *?*SAFEARRAY };
+        return self.read(Context{ .range = range, .origin = origin, .client = client, .result = result }, struct {
             fn f(a: *Accessibility, c: Context) Error!i32 {
                 var list: std.ArrayList([4]f64) = .empty;
                 defer list.deinit(alloc);
                 a.info_mutex.lock();
                 const geometry = a.geometry;
                 a.info_mutex.unlock();
-                try rects(&a.current, c.range.range(), geometry, &list);
+                if (c.range.ref.id != 0) {
+                    // All of the element, as for a point in it.
+                    if (c.range.start != c.range.end)
+                        try list.append(alloc, try a.nodeRect(c.range.ref, geometry, c.client));
+                } else try rects(&a.current, c.range.range(), geometry, &list);
 
                 const array = SafeArrayCreateVector(VT_R8, 0, @intCast(list.items.len * 4)) orelse
                     return error.OutOfMemory;
@@ -832,7 +1085,364 @@ const exports = struct {
             }
         }.f);
     }
+
+    /// Look at the program's tree. The events go out without `mutex`, since a
+    /// client that handles one can call the provider before that returns.
+    export fn ghostty_accessibility_tree(self: *Accessibility) void {
+        self.tree_mutex.lock();
+        defer self.tree_mutex.unlock();
+        {
+            self.info_mutex.lock();
+            defer self.info_mutex.unlock();
+            self.tree_due = null;
+        }
+        var events: SemanticTree.Events = .init(alloc);
+        defer events.deinit();
+        const wait = self.updateTree(&events) catch |err| wait: {
+            log.warn("could not update the semantic tree: {}", .{err});
+            break :wait null;
+        };
+        for (events.list.items) |event| self.raise(event) catch
+            log.warn("out of memory while raising accessibility events", .{});
+        if (wait) |ms| self.scheduleTree(ms);
+    }
+
+    export fn ghostty_accessibility_has_tree(self: *Accessibility) i32 {
+        return @intFromBool(self.has_tree.load(.acquire));
+    }
+
+    export fn ghostty_accessibility_tree_replaces_text(self: *Accessibility) i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return @intFromBool(self.tree.replacesText());
+    }
+
+    /// The node with the focus. Returns S_FALSE if there is none.
+    export fn ghostty_accessibility_node_focused(self: *Accessibility, result: *Ref) i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.tree.focus.id == 0) return S_FALSE;
+        result.* = self.tree.focus;
+        return S_OK;
+    }
+
+    /// Returns S_FALSE without an element in that direction.
+    export fn ghostty_accessibility_node_navigate(
+        self: *Accessibility,
+        ref: Ref,
+        direction: SemanticTree.Direction,
+        result: *Ref,
+    ) i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.closed) return UIA_E_ELEMENTNOTAVAILABLE;
+        result.* = (self.tree.navigate(ref, direction) catch |err| return hresult(err)) orelse return S_FALSE;
+        return S_OK;
+    }
+
+    /// The innermost node at a point of the screen, or S_FALSE.
+    export fn ghostty_accessibility_node_at(self: *Accessibility, x: f64, y: f64, result: *Ref) i32 {
+        var origin: w32.POINT = .{ .x = 0, .y = 0 };
+        if (w32.ClientToScreen(self.hwnd, &origin) == 0) return UIA_E_ELEMENTNOTAVAILABLE;
+        const Context = struct { x: f64, y: f64, result: *Ref };
+        return self.readNode(Context{
+            .x = x - @as(f64, @floatFromInt(origin.x)),
+            .y = y - @as(f64, @floatFromInt(origin.y)),
+            .result = result,
+        }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                a.info_mutex.lock();
+                const g = a.geometry;
+                a.info_mutex.unlock();
+                if (g.cell_width == 0 or g.cell_height == 0) return S_FALSE;
+                const col = @divFloor(@as(i64, @trunc(c.x)) - g.left, g.cell_width);
+                const row = @divFloor(@as(i64, @trunc(c.y)) - g.top, g.cell_height);
+                c.result.* = try a.tree.at(tmp, col, row) orelse return S_FALSE;
+                return S_OK;
+            }
+        }.f);
+    }
+
+    export fn ghostty_accessibility_node_info(self: *Accessibility, ref: Ref, result: *SemanticTree.Info) i32 {
+        const Context = struct { ref: Ref, result: *SemanticTree.Info };
+        return self.readNode(Context{ .ref = ref, .result = result }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                c.result.* = try a.tree.info(tmp, c.ref);
+                return S_OK;
+            }
+        }.f);
+    }
+
+    const String = enum(c_int) { name, help, value, language };
+
+    export fn ghostty_accessibility_node_string(self: *Accessibility, ref: Ref, which: String, result: *?BSTR) i32 {
+        const Context = struct { ref: Ref, which: String, result: *?BSTR };
+        return self.readNode(Context{ .ref = ref, .which = which, .result = result }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                c.result.* = try utf8ToBstr(switch (c.which) {
+                    .name => try a.tree.name(tmp, c.ref),
+                    .help => try a.tree.help(tmp, c.ref),
+                    .value => try a.tree.valueOf(tmp, c.ref),
+                    .language => try a.tree.language(c.ref),
+                });
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// The left, top, width and height of a node on the screen.
+    export fn ghostty_accessibility_node_rect(self: *Accessibility, ref: Ref, result: *[4]f64) i32 {
+        var origin: w32.POINT = .{ .x = 0, .y = 0 };
+        var client: w32.RECT = undefined;
+        if (w32.ClientToScreen(self.hwnd, &origin) == 0 or w32.GetClientRect(self.hwnd, &client) == 0)
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        const Context = struct { ref: Ref, client: w32.RECT, result: *[4]f64 };
+        const hr = self.readNode(Context{ .ref = ref, .client = client, .result = result }, struct {
+            fn f(a: *Accessibility, _: Allocator, c: Context) Error!i32 {
+                a.info_mutex.lock();
+                const geometry = a.geometry;
+                a.info_mutex.unlock();
+                c.result.* = try a.nodeRect(c.ref, geometry, c.client);
+                return S_OK;
+            }
+        }.f);
+        if (hr == S_OK) {
+            result[0] += @floatFromInt(origin.x);
+            result[1] += @floatFromInt(origin.y);
+        }
+        return hr;
+    }
+
+    /// Returns S_FALSE without a container.
+    export fn ghostty_accessibility_node_container(self: *Accessibility, ref: Ref, result: *Ref) i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        result.* = (self.tree.container(ref) catch |err| return hresult(err)) orelse return S_FALSE;
+        return S_OK;
+    }
+
+    /// Calls `add` with `context` for each selected node, while a lock is held.
+    export fn ghostty_accessibility_node_selection(
+        self: *Accessibility,
+        ref: Ref,
+        add: *const fn (*anyopaque, Ref) callconv(.c) i32,
+        context: *anyopaque,
+    ) i32 {
+        const Context = struct { ref: Ref, add: @TypeOf(add), context: *anyopaque };
+        return self.readNode(Context{ .ref = ref, .add = add, .context = context }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                for (try a.tree.selection(tmp, c.ref)) |selected| {
+                    const hr = c.add(c.context, selected);
+                    if (hr < 0) return hr;
+                }
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Calls `add` with `context` for each element that a node controls, while
+    /// a lock is held.
+    export fn ghostty_accessibility_node_controls(
+        self: *Accessibility,
+        ref: Ref,
+        add: *const fn (*anyopaque, Ref) callconv(.c) i32,
+        context: *anyopaque,
+    ) i32 {
+        const Context = struct { ref: Ref, add: @TypeOf(add), context: *anyopaque };
+        return self.readNode(Context{ .ref = ref, .add = add, .context = context }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                for (try a.tree.controls(tmp, c.ref)) |controlled| {
+                    const hr = c.add(c.context, controlled);
+                    if (hr < 0) return hr;
+                }
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Returns S_FALSE for what is neither a table nor a cell of one.
+    export fn ghostty_accessibility_node_place(self: *Accessibility, ref: Ref, result: *SemanticTree.Place) i32 {
+        const Context = struct { ref: Ref, result: *SemanticTree.Place };
+        return self.readNode(Context{ .ref = ref, .result = result }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                c.result.* = try a.tree.place(tmp, c.ref) orelse return S_FALSE;
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Calls `add` with `context` for each column or row header of a table or
+    /// of a cell, while a lock is held.
+    export fn ghostty_accessibility_node_headers(
+        self: *Accessibility,
+        ref: Ref,
+        axis: SemanticTree.Axis,
+        add: *const fn (*anyopaque, Ref) callconv(.c) i32,
+        context: *anyopaque,
+    ) i32 {
+        const Context = struct { ref: Ref, axis: SemanticTree.Axis, add: @TypeOf(add), context: *anyopaque };
+        return self.readNode(Context{ .ref = ref, .axis = axis, .add = add, .context = context }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                for (try a.tree.headers(tmp, c.ref, c.axis)) |header| {
+                    const hr = c.add(c.context, header);
+                    if (hr < 0) return hr;
+                }
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Returns S_FALSE if the program has not sent the cell.
+    export fn ghostty_accessibility_node_cell(self: *Accessibility, ref: Ref, row: u32, col: u32, result: *Ref) i32 {
+        const Context = struct { ref: Ref, row: u32, col: u32, result: *Ref };
+        return self.readNode(Context{ .ref = ref, .row = row, .col = col, .result = result }, struct {
+            fn f(a: *Accessibility, tmp: Allocator, c: Context) Error!i32 {
+                c.result.* = try a.tree.cellAt(tmp, c.ref, c.row, c.col) orelse return S_FALSE;
+                return S_OK;
+            }
+        }.f);
+    }
+
+    /// Ask the program to do one of the actions without parameters. A click on
+    /// one of a node's custom actions is that action.
+    export fn ghostty_accessibility_node_act(self: *Accessibility, ref: Ref, action: [*:0]const u8) i32 {
+        const standard = std.meta.stringToEnum(StandardAction, std.mem.span(action)) orelse return E_INVALIDARG;
+        if (ref.action != 0 and standard == .click) return self.act(ref, .{ .custom = @intCast(ref.action) });
+        return self.act(ref, .{ .standard = standard });
+    }
+
+    export fn ghostty_accessibility_node_set_value(self: *Accessibility, ref: Ref, utf16: [*:0]const u16) i32 {
+        const value = std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.span(utf16)) catch |err| return switch (err) {
+            error.OutOfMemory => E_OUTOFMEMORY,
+            else => E_INVALIDARG,
+        };
+        defer alloc.free(value);
+        const number = number: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const node = self.tree.nodeOf(ref) catch |err| return hresult(err);
+            break :number SemanticTree.isNumberInField(node);
+        };
+        if (number) return setNumber(self, ref, SemanticTree.parseNumber(value) orelse return E_INVALIDARG);
+        return self.act(ref, .{ .set_value = value });
+    }
+
+    export fn ghostty_accessibility_node_set_number(self: *Accessibility, ref: Ref, value: f64) i32 {
+        return setNumber(self, ref, value);
+    }
+
+    /// Ask the program to select a range, or to move the caret to an empty one.
+    export fn ghostty_accessibility_range_select(self: *Accessibility, range: *const Position) i32 {
+        const anchor = std.math.cast(u32, range.start) orelse return E_INVALIDARG;
+        const focus = std.math.cast(u32, range.end) orelse return E_INVALIDARG;
+        return self.act(range.ref, .{ .set_selection = .{ .anchor = anchor, .focus = focus } });
+    }
 };
+
+const StandardAction = @FieldType(terminal.osc508.Action, "standard");
+
+fn act(self: *Accessibility, ref: Ref, action: terminal.osc508.Action) i32 {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    const core = self.core orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    _ = self.tree.nodeOf(ref) catch |err| return hresult(err);
+    if (ref.action != 0 and action != .custom) return UIA_E_NOTSUPPORTED;
+    const sent = core.semanticTreeAction(ref.id, action) catch |err| {
+        log.warn("could not send a semantic tree action: {}", .{err});
+        return E_OUTOFMEMORY;
+    };
+    return if (sent) S_OK else UIA_E_NOTSUPPORTED;
+}
+
+fn setNumber(self: *Accessibility, ref: Ref, value: f64) i32 {
+    const hr = self.act(ref, .{ .set_number = value });
+    if (hr != UIA_E_NOTSUPPORTED) return hr;
+    // Most programs can only take a step.
+    const now = now: {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const node = self.tree.nodeOf(ref) catch |err| return hresult(err);
+        break :now node.num orelse 0;
+    };
+    if (value == now) return S_OK;
+    return self.act(ref, .{ .standard = if (value > now) .increment else .decrement });
+}
+
+/// Run `body` on the program's tree, with memory for the call, and return an
+/// HRESULT for it.
+fn readNode(
+    self: *Accessibility,
+    context: anytype,
+    comptime body: fn (*Accessibility, Allocator, @TypeOf(context)) Error!i32,
+) i32 {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    if (self.closed) return UIA_E_ELEMENTNOTAVAILABLE;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    return body(self, arena.allocator(), context) catch |err| hresult(err);
+}
+
+/// Where a node is, in client pixels. What sticks out of the pane is cut off,
+/// and a node has all of the pane if neither it nor anything around it says
+/// where it is.
+fn nodeRect(self: *Accessibility, ref: Ref, geometry: Geometry, client: w32.RECT) Error![4]f64 {
+    const width: f64 = @floatFromInt(client.right);
+    const height: f64 = @floatFromInt(client.bottom);
+    const cells = try self.tree.highlight(alloc, ref) orelse return .{ 0, 0, width, height };
+    const edge = struct {
+        fn f(padding: u32, cell: u32, n: i64, max: f64) f64 {
+            const at = @as(f64, @floatFromInt(padding)) + @as(f64, @floatFromInt(cell)) * @as(f64, @floatFromInt(n));
+            return std.math.clamp(at, 0, max);
+        }
+    }.f;
+    const left = edge(geometry.left, geometry.cell_width, cells.left, width);
+    const top = edge(geometry.top, geometry.cell_height, cells.top, height);
+    return .{
+        left,
+        top,
+        edge(geometry.left, geometry.cell_width, cells.right, width) - left,
+        edge(geometry.top, geometry.cell_height, cells.bottom, height) - top,
+    };
+}
+
+fn raise(self: *Accessibility, event: SemanticTree.Event) Allocator.Error!void {
+    const provider = self.provider;
+    switch (event) {
+        .structure_changed => ghostty_accessibility_raise_structure_changed(provider),
+        .plain => |v| ghostty_accessibility_node_raise(provider, v.ref, @backingInt(v.id)),
+        .string => |v| {
+            const old = try utf8ToBstr(v.old);
+            defer SysFreeString(old);
+            const new = try utf8ToBstr(v.new);
+            defer SysFreeString(new);
+            ghostty_accessibility_node_raise_string(provider, v.ref, @backingInt(v.property), old, new);
+        },
+        .integer => |v| ghostty_accessibility_node_raise_integer(
+            provider,
+            v.ref,
+            @backingInt(v.property),
+            v.old,
+            v.new,
+            @intFromBool(v.property == .is_enabled or v.property == .is_selected or v.property == .is_data_valid),
+        ),
+        .number => |v| ghostty_accessibility_node_raise_number(provider, v.ref, @backingInt(v.property), v.old, v.new),
+        .notification => |v| {
+            const text = try utf8ToBstr(v.text);
+            defer SysFreeString(text);
+            ghostty_accessibility_node_notify(provider, v.ref, @backingInt(v.processing), text);
+        },
+    }
+}
+
+/// The text must be valid UTF-8, as all of a tree is.
+fn utf8ToBstr(text: []const u8) Allocator.Error!BSTR {
+    const units = std.unicode.calcUtf16LeLen(text) catch 0;
+    const result = SysAllocStringLen(null, std.math.cast(u32, units) orelse return error.OutOfMemory) orelse
+        return error.OutOfMemory;
+    if (units > 0) _ = std.unicode.utf8ToUtf16Le(result[0..units], text) catch unreachable;
+    return result;
+}
 
 /// The character nearest to a point in client pixels.
 fn positionAt(self: *Accessibility, x: f64, y: f64) usize {
@@ -871,7 +1481,7 @@ const TestPane = struct {
         self.state = .{ .mutex = &self.mutex, .terminal = &self.term };
         self.accessibility = try alloc.create(Accessibility);
         self.accessibility.* = .{ .hwnd = undefined, .geometry = .{} };
-        self.accessibility.attach(&self.state);
+        self.accessibility.renderer_state = &self.state;
     }
 
     fn deinit(self: *TestPane) void {
@@ -886,7 +1496,7 @@ const TestPane = struct {
         self.accessibility.dirty.store(true, .release);
     }
 
-    fn expectText(self: *TestPane, range: *const Position, expected: []const u8) !void {
+    fn expectText(self: *TestPane, range: *Position, expected: []const u8) !void {
         var bstr: ?BSTR = null;
         try testing.expectEqual(S_OK, exports.ghostty_accessibility_range_text(self.accessibility, range, -1, &bstr));
         try expectBstr(bstr, expected);
@@ -1102,6 +1712,32 @@ test "accessibility: changes and new output" {
     // And so is what appeared while no client listened.
     a.stopAnnouncing();
     pane.write("\r\nmissed");
+    try pane.expectChanges(.{});
+}
+
+test "accessibility: text waits for a program that may describe it" {
+    var pane: TestPane = undefined;
+    try pane.init(20, 4);
+    defer pane.deinit();
+    const a = pane.accessibility;
+    a.focused.store(true, .release);
+    pane.write("$ app");
+    try pane.expectChanges(.{});
+
+    // Without a tree, what was held back is one change.
+    pane.write("\r\none");
+    try a.refresh();
+    try testing.expectEqual(Changes{ .again_ms = 400 }, try a.changesOf(.{ .held = 400 }));
+    pane.write("\r\ntwo");
+    try a.refresh();
+    try testing.expectEqual(Changes{ .again_ms = 300 }, try a.changesOf(.{ .held = 300 }));
+    try pane.expectChanges(.{ .text = true, .caret = true, .output = "one\ntwo\n" });
+
+    // With one, it is not news, even after the program ends.
+    pane.write("\r\nthree");
+    try a.refresh();
+    try testing.expectEqual(Changes{ .again_ms = 200 }, try a.changesOf(.{ .held = 200 }));
+    try testing.expectEqual(Changes{}, try a.changesOf(.replaced));
     try pane.expectChanges(.{});
 }
 

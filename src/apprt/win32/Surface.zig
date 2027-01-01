@@ -536,7 +536,7 @@ pub fn initWithOptions(
     self.core_surface_ready = true;
     self.core_surface_initialized = true;
     if (self.accessibility.load(.acquire)) |accessibility|
-        accessibility.attach(&self.core_surface.renderer_state);
+        accessibility.attach(&self.core_surface);
     app.requestPaletteRefresh();
 }
 /// The presenter runs on the renderer thread. Once it returns, the thread
@@ -1703,8 +1703,14 @@ fn updateAccessibleTitle(self: *Surface) void {
 /// Handle the WM_GETOBJECT of a UI Automation client. Null if there is no
 /// provider to return.
 pub fn handleGetObject(self: *Surface, wparam: usize, lparam: isize) ?isize {
+    const accessibility = self.createAccessibility() orelse return null;
+    return accessibility.getObject(wparam, lparam);
+}
+
+/// The pane's accessibility state, created if there is none yet.
+fn createAccessibility(self: *Surface) ?*Accessibility {
     const hwnd = self.hwnd orelse return null;
-    const accessibility = self.accessibility.load(.acquire) orelse accessibility: {
+    return self.accessibility.load(.acquire) orelse accessibility: {
         const created = Accessibility.create(
             hwnd,
             self.effectiveTitle(),
@@ -1715,11 +1721,10 @@ pub fn handleGetObject(self: *Surface, wparam: usize, lparam: isize) ?isize {
             log.warn("could not create a UI Automation provider: {}", .{err});
             return null;
         };
-        if (self.core_surface_ready) created.attach(&self.core_surface.renderer_state);
+        if (self.core_surface_ready) created.attach(&self.core_surface);
         self.accessibility.store(created, .release);
         break :accessibility created;
     };
-    return accessibility.getObject(wparam, lparam);
 }
 
 /// Toggle fullscreen mode. Delegates to the parent Window.
@@ -3262,6 +3267,7 @@ fn handleKeyEventWithNative(
         return;
     }
     self.packet_char_pending = false;
+    if (action != .release) if (self.accessibility.load(.acquire)) |accessibility| accessibility.keyPressed(vk);
 
     // Determine left/right for modifier keys using the extended key flag
     // (bit 24 of lparam), the scan code and specific left/right VK codes.
@@ -4905,7 +4911,10 @@ fn expectKeyText(self: *Surface, vk: u16, lparam: isize, comptime native: type) 
 /// posts one WM_CHAR per UTF-16 unit for exactly the keys that translate to
 /// text, control characters such as Enter and Tab included.
 fn setKeyText(self: *Surface, text: []const u16) void {
-    if (self.accessibility.load(.acquire)) |accessibility| accessibility.typed(text);
+    if (self.accessibility.load(.acquire)) |accessibility| {
+        accessibility.typed(text);
+        if (self.hwnd) |hwnd| accessibility.showTyping(hwnd, text);
+    }
     const len = @min(text.len, self.key_text.len);
     @memcpy(self.key_text[0..len], text[0..len]);
     self.key_text_units = @intCast(len);
@@ -5219,6 +5228,10 @@ fn withdrawDesktopNotifications(self: *Surface) void {
 }
 
 pub fn handleFocus(self: *Surface, focused: bool) void {
+    // JAWS can miss the focus change of a window that is just opening. It then
+    // stays on what had the focus before and never asks for the pane, so don't
+    // wait for it to ask before reporting the focus.
+    if (focused and w32.screenReaderRunning()) _ = self.createAccessibility();
     if (self.accessibility.load(.acquire)) |accessibility| accessibility.setFocused(focused);
     if (!self.core_surface_ready) return;
     if (focused) {

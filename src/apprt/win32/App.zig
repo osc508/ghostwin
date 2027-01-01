@@ -1840,6 +1840,15 @@ pub fn performAction(
             .surface => |core_surface| core_surface.rt_surface.parent_window.swapSplit(value),
         },
 
+        .semantic_tree_changed => {
+            const core_surface = switch (target) {
+                .app => return false,
+                .surface => |v| v,
+            };
+            if (core_surface.rt_surface.accessibility.load(.acquire)) |accessibility| accessibility.treeChanged();
+            return true;
+        },
+
         .resize_split => {
             switch (target) {
                 .app => {},
@@ -2707,6 +2716,8 @@ pub fn surfaceWndProc(
             // itself: a Unicode packet from SendInput (VK_PACKET, see
             // App.translatesMessage) or a character posted to the window.
             // IME commits arrive as WM_IME_COMPOSITION instead.
+            // Copies for screen readers are not text to send.
+            if (lparam == Accessibility.typing_lparam) return 0;
             surface.handleCharEvent(wparam);
             return 0;
         },
@@ -3490,6 +3501,10 @@ test "injected Unicode text reaches the program as Win32 input records" {
     // A character posted on its own, as window-targeted automation does.
     try t.post(w32.WM_CHAR, 'z', 1);
     try t.expectInput("\x1b[0;0;122;1;0;1_\x1b[0;0;122;0;0;1_");
+
+    // The copies that screen readers get of typed text are not typed again.
+    try t.post(w32.WM_CHAR, 'z', Accessibility.typing_lparam);
+    try t.expectInput("");
 
     // NUL and other C0 controls are not text. A posted packet translates
     // to NUL because only real injected input carries a character.

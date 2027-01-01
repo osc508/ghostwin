@@ -371,6 +371,11 @@ pub const Action = union(Key) {
     /// target of goto_split but without wrapping around.
     swap_split: GotoSplit,
 
+    /// The tree that the program describes its interface with (OSC 508)
+    /// changed, or the program has something to announce. The apprt should
+    /// read them itself; this carries no payload.
+    semantic_tree_changed,
+
     /// Sync with: ghostty_action_tag_e
     pub const Key = enum(c_int) {
         quit,
@@ -445,6 +450,7 @@ pub const Action = union(Key) {
         resize_window,
         set_window_theme,
         swap_split,
+        semantic_tree_changed,
 
         test "ghostty.h Action.Key" {
             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
